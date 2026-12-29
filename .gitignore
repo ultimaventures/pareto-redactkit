@@ -1,0 +1,10 @@
+# Local-only: contain originals or real names. Never commit.
+out/
+inbox/*
+!inbox/.gitkeep
+vault.json
+report.md
+packet.md
+deny-list.local.txt
+__pycache__/
+*.pyc
