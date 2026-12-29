@@ -1,0 +1,5 @@
+# Known people/entities, one per line. Variants after |.
+# PERSON: Jane Example | Jane | J. Example
+# BUSINESS: Example Hospitality Co | Example Hospitality
+# Add every employee, board member, and business name variant here.
+# This list is the name-recall engine in v0 — keep it current.

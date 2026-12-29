@@ -1,0 +1,3 @@
+# Exact spans dismissed as benign after near-miss review, one per line.
+# Dismissals persist: each false positive is paid once.
+# Allow-list never overrides exact never-egress recognizers (SSN etc.).
