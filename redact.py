@@ -304,14 +304,22 @@ RECOGNIZERS = [
 ACCOUNT_SEP = (r"(?:[ \u00a0\u202f]*"
                r"(?:[-\u2010-\u2015\u2212][ \u00a0\u202f]*)+"
                r"|[ \u00a0\u202f]+|\.+)")
-_DATE_CORE = (r"(?:(?:19|20)\d{2}[-/.](?:0?[1-9]|1[0-2])[-/.]"
+# Any four-digit year: a following 1899-12-01 or 2100-12-01 is
+# still a whole date to keep, not account digits to swallow.
+_DATE_CORE = (r"(?:\d{4}[-/.](?:0?[1-9]|1[0-2])[-/.]"
               r"(?:0?[1-9]|[12]\d|3[01])"
               r"|(?:0?[1-9]|[12]\d|3[01])[-/.]"
-              r"(?:0?[1-9]|[12]\d|3[01])[-/.](?:19|20)\d{2})")
-ACCOUNT_RUN = (r"(?<!\d)(?!" + _DATE_CORE +
-               r"(?!\d|[-. \u00a0\u202f\u2010-\u2015\u2212]\d))"
+              r"(?:0?[1-9]|[12]\d|3[01])[-/.]\d{4})")
+# A date only counts as whole when nothing numeric follows it:
+# "1234-12-11-2010-99" is a grouped account whose middle merely
+# looks like a date (the trailing -99 makes it an identifier),
+# and a date followed by spaces then more digits is a prefix,
+# not a standalone date. Both boundaries therefore reject a
+# separator run (one or more) leading to another digit.
+_DATE_END = r"(?!\d|[-. \u00a0\u202f\u2010-\u2015\u2212]+\d)"
+ACCOUNT_RUN = (r"(?<!\d)(?!" + _DATE_CORE + _DATE_END + r")"
                r"\d(?:(?:" + ACCOUNT_SEP + r"(?!" + _DATE_CORE +
-               r"(?!\d)))?\d){7,}")
+               _DATE_END + r"))?\d){7,}")
 ACCOUNT_RUN_RE = re.compile(ACCOUNT_RUN)
 BANK_ACCOUNT_RE = re.compile(
     r"(?i)\b(?:account|acct|a/c)\s*(?:#|no\.?|number|num)?\s*"
@@ -691,7 +699,22 @@ def process_table(rows, state, source, use_presidio=False):
                     r"[$€£]?\(?-?[\d,]+(?:\.\d+)?%?\)?",
                     (c or "").strip()))
             for c in row)
-        if (label_like and drops - head_drops and signals >= 2
+        # A non-year numeric header cell ("Payee,Bank Acct,1"
+        # under a title row) is not label-like, yet the row is
+        # still the real header when the data under its drop
+        # column is account-shaped — that combination once
+        # shipped the account clean under a blank rendered
+        # header. The ledger row stays data: no account-shaped
+        # cell sits under its drop-matching column.
+        drop_cols = [i for i, c in enumerate(row)
+                     if normalize_header(c) in drops - head_drops]
+        account_under_drop = header_has_blank and any(
+            i < len(later)
+            and ACCOUNT_RUN_RE.fullmatch((later[i] or "").strip())
+            and len(_digits(later[i])) >= 8
+            for later in body[idx - 1:] for i in drop_cols)
+        if ((label_like or account_under_drop)
+                and drops - head_drops and signals >= 2
                 and (any(not (h or "").strip() for h in header)
                      or signals > head_signals)):
             raise ValueError(
@@ -2184,6 +2207,46 @@ def selftest():
                         None)
         check("xlsx t=str empty formula reads as blank",
               probs == [])
+
+        # --- Re-review of bef712e: one seeded check per finding ---
+        # Non-year numeric header cell under a title row still
+        # stops when account-shaped data sits under the drop
+        # column (ledger fixtures above stay data).
+        (td / "titlenum.csv").write_text(
+            "Vendor Report,,\nPayee,Bank Acct,1\n"
+            "Acme,987654321012,5\n", encoding="utf-8")
+        try:
+            run([td / "titlenum.csv"], td / "outtitlenum",
+                td / "deny-list.txt", td / "empty2.txt", None)
+            check("title row over numeric header stops", False)
+        except ValueError as e:
+            check("title row over numeric header stops",
+                  "title row" in str(e)
+                  and not (td / "outtitlenum"
+                           / "packet.md").exists())
+
+        # A date-like substring inside a grouped account does
+        # not interrupt matching; a leading date followed by
+        # spaces and an account masks; account-then-date and
+        # out-of-range years are kept whole.
+        (td / "acctdate3.txt").write_text(
+            "Bank account 1234-12-11-2010-99\n"
+            "Bank account 2026-12-01  987654321012\n"
+            "Bank account 987654321013 1899-12-01\n"
+            "Bank account 987654321014 2100-12-01\n",
+            encoding="utf-8")
+        st, probs = run([td / "acctdate3.txt"], td / "outacctdate3",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outacctdate3" / "packet.md").read_text(
+            encoding="utf-8")
+        check("grouped account with date-like middle masked",
+              "1234-12-11-2010-99" not in pkt
+              and "987654321012" not in pkt
+              and "987654321013" not in pkt
+              and "987654321014" not in pkt
+              and "[BANK_ACCOUNT-REMOVED] 1899-12-01" in pkt
+              and "[BANK_ACCOUNT-REMOVED] 2100-12-01" in pkt
+              and probs == [])
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
