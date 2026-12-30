@@ -822,7 +822,11 @@ def redact_text(text, state, source):
     out, pos = [], 0
     for start, _prio, end, cls, replacement in candidates:
         if start < pos:
-            continue  # overlapped by a higher-priority span
+            # Overlapped by a higher-priority span: one mask
+            # covers the union, so a longer overlapping span
+            # cannot leak its trailing digits past the mask.
+            pos = max(pos, end)
+            continue
         out.append(text[pos:start])
         state.bump(cls)
         if _prio != 2:
@@ -888,9 +892,27 @@ def _context(text, start, end, kind, window=40):
                           text[lo:hi], re.I))
 
 
-def _snippet(text, start, end, window=30):
+def _sanitized_snippet(text, start, end, spans, window=30):
+    """Context snippet with exact-identifier spans masked out
+    (union of overlapping spans, so a longer span sharing a
+    start with a
+    shorter one cannot leak its trailing digits). Detection and
+    context distances are judged on the original text; only the
+    stored context is sanitized, so report.md never carries a
+    raw identifier that sat next to a near-miss flag."""
     lo, hi = max(0, start - window), min(len(text), end + window)
-    return text[lo:hi].replace("\n", " ")
+    parts, pos = [], lo
+    for span_start, span_end in sorted(spans):
+        if span_end <= lo or span_start >= hi:
+            continue
+        if span_start < pos:
+            pos = max(pos, min(span_end, hi))
+            continue
+        parts.append(text[pos:span_start])
+        parts.append("[REDACTED]")
+        pos = min(span_end, hi)
+    parts.append(text[pos:hi])
+    return "".join(parts).replace("\n", " ")
 
 
 def exact_spans(text):
@@ -920,10 +942,13 @@ def exact_spans(text):
     return spans
 
 
-def collect_near_misses(text, state, source):
+def collect_near_misses(text, state, source, extra_taken=()):
     """EX-18a tiers. Flag-and-block: never auto-redact, never pass.
-    Allow-listed spans are dismissed (persisted human decision)."""
-    taken = exact_spans(text)
+    Allow-listed spans are dismissed (persisted human decision).
+    extra_taken: spans already masked by the caller (account
+    runs) — flags overlapping them are skipped and stored
+    contexts mask them, without shortening the text first."""
+    taken = exact_spans(text) + list(extra_taken)
 
     def overlaps(s, e):
         return any(s < te and ts < e for ts, te in taken)
@@ -940,7 +965,8 @@ def collect_near_misses(text, state, source):
             return
         state.near_misses.append({
             "tier": tier, "kind": kind, "span": span, "source": source,
-            "context": _snippet(text, start, end)})
+            "context": _sanitized_snippet(text, start, end,
+                                          taken)})
 
     # N1: separator-shaped, exactly one confusable/letter position.
     n1_patterns = [
@@ -1216,20 +1242,14 @@ def _is_header_label(cell, policy):
 
 
 def _collect_near_misses_masked(text, state, source):
-    """collect_near_misses with exact identifiers masked out
-    first, so a flag's context snippet never carries a valid
-    identifier sitting next to the near-miss — the
-    placeholder-column guarantee is that raw identifiers
-    reach neither vault.json nor report.md."""
-    parts, pos = [], 0
-    for span_start, span_end in sorted(exact_spans(text)):
-        if span_start < pos:
-            continue
-        parts.append(text[pos:span_start])
-        parts.append("[REDACTED]")
-        pos = span_end
-    parts.append(text[pos:])
-    collect_near_misses("".join(parts), state, source)
+    """collect_near_misses for a cell about to be masked whole:
+    flags are judged on the original text (replacing exact
+    identifiers with short tokens first once pulled a distant
+    number inside the SSN context window and false-blocked a
+    clean cell), and collect_near_misses sanitizes each stored
+    context — the placeholder-column guarantee is that raw
+    identifiers reach neither vault.json nor report.md."""
+    collect_near_misses(text, state, source)
 
 
 def process_table(rows, state, source, use_presidio=False):
@@ -1352,11 +1372,19 @@ def process_table(rows, state, source, use_presidio=False):
                    for i, c in enumerate(row))
             or any(_typed_mismatch(i, (c or "").strip())
                    for i, c in enumerate(row)))
+        # Equal signal counts do not dismiss a later sensitive
+        # header: counting account-value headers as evidence
+        # ("Checking Account (SEK),Description" = 2) once let
+        # "Payee,SSN" (= 2) pass as data and shipped the SSN
+        # under Description. A genuine qualified header stays
+        # accepted because its data rows are not label-like
+        # header rows / carry no title evidence, not because
+        # its signal count wins a tie.
         if (drops - head_drops and signals >= 2
                 and ((account_under_drop and title_evidence)
                      or (label_like
                          and (header_has_blank
-                              or signals > head_signals)))):
+                              or signals >= head_signals)))):
             raise ValueError(
                 f"{source}: row {idx} looks like the real header "
                 f"({', '.join(c for c in row if c)}) under a "
@@ -1442,6 +1470,7 @@ def process_table(rows, state, source, use_presidio=False):
                 masked, pos = [], 0
                 for span_start, span_end in spans:
                     if span_start < pos:
+                        pos = max(pos, span_end)  # union mask
                         continue
                     masked.append(value[pos:span_start])
                     masked.append(state.mask("BANK_ACCOUNT"))
@@ -1457,10 +1486,19 @@ def process_table(rows, state, source, use_presidio=False):
                             "tier": "N3" if digits == 7 else "N2",
                             "kind": "BANK_ACCOUNT",
                             "span": m.group(), "source": source,
-                            "context": _snippet(value, m.start(),
-                                                m.end())})
+                            "context": _sanitized_snippet(
+                                value, m.start(), m.end(),
+                                [s for s in exact_spans(value)
+                                 if s[1] <= m.start()
+                                 or s[0] >= m.end()])})
                 if grouped or runs:
-                    collect_near_misses(masked, state, source)
+                    # Judge independent near-misses on the
+                    # original cell (masking first shortens
+                    # context distances); account spans are
+                    # extra-taken so they neither flag nor
+                    # land in a stored context.
+                    collect_near_misses(value, state, source,
+                                        extra_taken=spans)
                     state.bump("BANK_ACCOUNT")
                     state.never_egress_found = True
                     retained = redact_text(masked, state, source)
@@ -1503,30 +1541,27 @@ def process_table(rows, state, source, use_presidio=False):
                                     "kind": "BANK_ACCOUNT",
                                     "span": m.group(),
                                     "source": source,
-                                    "context": _snippet(
-                                        value, m.start(), m.end())})
+                                    "context": _sanitized_snippet(
+                                        value, m.start(), m.end(),
+                                        [s for s in
+                                         exact_spans(value)
+                                         if s[1] <= m.start()
+                                         or s[0] >= m.end()])})
                         # Masking whole must not swallow an
                         # independent near-miss elsewhere in
                         # the cell ("... 987654321012 SSN
                         # 123-45-67B9" once shipped clean, flag
-                        # lost): collect from the non-account
-                        # remainder, account spans replaced by
-                        # the mask token so the number itself
-                        # never lands in a flag context.
+                        # lost): collect on the original cell
+                        # with the account spans extra-taken, so
+                        # distances stay true and the number
+                        # itself never lands in a flag context
+                        # (overlapping spans union in the
+                        # sanitizer, trailing digits included).
                         spans = sorted(
                             [(g.start(), g.end())
                              for g in grouped_all] + runs)
-                        remainder, pos = [], 0
-                        for span_start, span_end in spans:
-                            if span_start < pos:
-                                continue
-                            remainder.append(value[pos:span_start])
-                            remainder.append(
-                                state.mask("BANK_ACCOUNT"))
-                            pos = span_end
-                        remainder.append(value[pos:])
-                        _collect_near_misses_masked(
-                            "".join(remainder), state, source)
+                        collect_near_misses(value, state, source,
+                                            extra_taken=spans)
                         state.bump("BANK_ACCOUNT")
                         state.never_egress_found = True
                         cells.append(state.mask("BANK_ACCOUNT"))
@@ -4333,9 +4368,15 @@ def selftest():
             "Bank Account,Debit,10\n"
             "98765432,Debit,20\n",
             encoding="utf-8")
+        # Each whole-cell masking path in its own run: with
+        # both cells in one file, either path collecting the
+        # flag satisfied the assertion for both.
         (td / "holderflag.csv").write_text(
-            "Checking Account (Holder Name),Employee,Amount\n"
-            "Alice Exampleton 987654321012 SSN 123-45-67B9,"
+            "Checking Account (Holder Name),Amount\n"
+            "Alice Exampleton 987654321012 SSN 123-45-67B9,10\n",
+            encoding="utf-8")
+        (td / "employeeflag.csv").write_text(
+            "Employee,Amount\n"
             "123-45-6789 123-45-67B9,10\n",
             encoding="utf-8")
         numbered_ok = True
@@ -4387,6 +4428,22 @@ def selftest():
                         for v in ("987654321012",
                                   "Alice Exampleton",
                                   "123-45-6789"))
+            st, probs = run([td / "employeeflag.csv"],
+                            td / f"outemployeeflag{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            out = td / f"outemployeeflag{label}"
+            pkt = (out / "packet.md").read_text(encoding="utf-8")
+            vault = (out / "vault.json").read_text(
+                encoding="utf-8")
+            report = (out / "report.md").read_text(
+                encoding="utf-8")
+            numbered_ok = numbered_ok and bool(probs) \
+                and any(nm["span"] == "123-45-67B9"
+                        for nm in st.near_misses) \
+                and all(v not in pkt and v not in vault
+                        and v not in report
+                        for v in ("123-45-6789",))
         probe = State([], set(), DEFAULT_POLICY)
         check("numbered headers drop/value-check, qualified "
               "header is title evidence, masked placeholder "
@@ -4396,6 +4453,79 @@ def selftest():
               and bool(egress_lint(
                   "| Account 1 |\n|---|\n| 987654321012 |\n",
                   probe)))
+
+        # --- CodeRabbit review of 31784a0: four findings ---
+        # 1. Near-miss context distances are judged on the
+        # original cell: masking a valid SSN + long email to
+        # short tokens must not pull a distant number inside
+        # the SSN context window and false-block. 2. (Above:
+        # each whole-cell masking path asserted in its own
+        # run.) 3. Equal header-signal counts do not dismiss
+        # a displaced sensitive header ("Checking Account
+        # (SEK),Description" over "Payee,SSN" stops; the
+        # genuine SEK ledger above still passes). 4.
+        # Overlapping exact spans union-mask, so trailing
+        # digits reach neither packet nor report context.
+        (td / "distance.csv").write_text(
+            "Employee,Amount\n"
+            "\"SSN 123-45-6789 " + "a" * 60
+            + "@example.com 999456789\",10\n",
+            encoding="utf-8")
+        (td / "displaced.csv").write_text(
+            "Checking Account (SEK),Description\n"
+            "Payee,SSN\n"
+            "A synthetic company name for the monthly "
+            "payroll export,123456789\n",
+            encoding="utf-8")
+        (td / "overlap.csv").write_text(
+            "Employee,Amount\n"
+            "\"Bank account 123-45-6789 987654321012; "
+            "SSN 123-45-67B9\",10\n",
+            encoding="utf-8")
+        review_ok = True
+        for label, policy in (("default", None),
+                              ("schema",
+                               BASE / "schema-policy.json")):
+            st, probs = run([td / "distance.csv"],
+                            td / f"outdistance{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            pkt = (td / f"outdistance{label}"
+                   / "packet.md").read_text(encoding="utf-8")
+            review_ok = review_ok and probs == [] \
+                and st.near_misses == [] \
+                and "123-45-6789" not in pkt \
+                and "999456789" not in pkt
+            try:
+                run([td / "displaced.csv"],
+                    td / f"outdisplaced{label}",
+                    td / "deny-list.txt", td / "empty2.txt",
+                    policy)
+                review_ok = False
+            except ValueError as e:
+                review_ok = review_ok \
+                    and "title row" in str(e)
+            st, probs = run([td / "overlap.csv"],
+                            td / f"outoverlap{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            out = td / f"outoverlap{label}"
+            pkt = (out / "packet.md").read_text(encoding="utf-8")
+            vault = (out / "vault.json").read_text(
+                encoding="utf-8")
+            report = (out / "report.md").read_text(
+                encoding="utf-8")
+            review_ok = review_ok and bool(probs) \
+                and any(nm["span"] == "123-45-67B9"
+                        for nm in st.near_misses) \
+                and all(v not in pkt and v not in vault
+                        and v not in report
+                        for v in ("987654321012",
+                                  "123-45-6789"))
+        check("near-miss distances judged pre-mask, equal "
+              "signals do not dismiss displaced header, "
+              "overlapping spans union-mask (both policies)",
+              review_ok)
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
