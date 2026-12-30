@@ -86,9 +86,13 @@ DEFAULT_POLICY = {
         r"\btax ?(ids?|identifi(cation|er)s?)\b",
         r"routing", r"bank accounts?",
         r"\bbank accts?\b",
-        r"account\s*(#|no\.?\b|numbers?\b|num\b)",
-        r"\bacct\.?\s*(#|no\.?\b|numbers?\b|num\b)",
-        r"card\s*(#|no\.?|numbers?)", r"credit cards?",
+        # Numeric suffixes ("Account No1", "Acct Number2") are
+        # still number columns; the trailing boundary keeps
+        # "Account NOK" / "Card Notes" out of "no".
+        r"account\s*(#|no\.?\s*\d*\b|numbers?\s*\d*\b|num\s*\d*\b)",
+        r"\bacct\.?\s*(#|no\.?\s*\d*\b|numbers?\s*\d*\b|num\s*\d*\b)",
+        r"card\s*(#|no\.?\s*\d*\b|numbers?\s*\d*\b|num\s*\d*\b)",
+        r"credit cards?",
     ],
     "placeholder_columns": {
         "PERSON": [r"\bemployees?\b", r"\bstaff\b", r"\bworkers?\b"],
@@ -131,17 +135,21 @@ DEFAULT_POLICY = {
     # currencies, so a holder/name qualifier ("(Holder Name)",
     # "(Customer)") still placeholders as ENTITY instead of
     # riding the keep alias raw. An empty qualifier ("Checking
-    # Account ()") counts too. In a placeholder column under
+    # Account ()") counts too, as does a bare numeric qualifier
+    # ("Account 1", "Acct 2" -- numbered columns whose cells
+    # are value-checked, not dropped, so names survive). In a
+    # placeholder column under
     # one of these headers, process_table runs the account
     # checks before placeholdering, so a holder name next to
     # a number masks whole -- never retained, and never stored
     # in the vault or report.
-    "account_value_headers": [r"^account(?:\s*\(.*\)|\s+[a-z]{2,4})?$",
-                              r"account name",
-                              r"^acct(?:\s*\(.*\)|\s+[a-z]{2,4})?$",
-                              r"^checking account(?:\s*\(.*\)|\s+[a-z]{2,4})?$",
-                              r"^account id(?:\s*\(.*\)|\s+[a-z]{2,4})?$",
-                              r"gl account"],
+    "account_value_headers": [
+        r"^account(?:\s*\(.*\)|\s+(?:[a-z]{2,4}|\d+))?$",
+        r"account name",
+        r"^acct(?:\s*\(.*\)|\s+(?:[a-z]{2,4}|\d+))?$",
+        r"^checking account(?:\s*\(.*\)|\s+(?:[a-z]{2,4}|\d+))?$",
+        r"^account id(?:\s*\(.*\)|\s+(?:[a-z]{2,4}|\d+))?$",
+        r"gl account"],
 }
 
 
@@ -1150,8 +1158,13 @@ def _account_shaped(value):
 
 def _header_signals(row, policy):
     """(signal_count, drop_headers): cells matching any policy
-    pattern (drop, keep, or placeholder) — a real header row
-    matches several; a title or data row usually matches few."""
+    pattern (drop, keep, placeholder, or account-value) — a
+    real header row matches several; a title or data row
+    usually matches few. Account-value headers count even
+    where the restricted keep rules do not ("Checking Account
+    (SEK)"): they are classified headers, not title text, and
+    treating one as unclassified once stopped a valid ledger
+    as a suspected title row."""
     signals, drops = 0, set()
     for cell in row:
         h = normalize_header(cell or "")
@@ -1165,7 +1178,12 @@ def _header_signals(row, policy):
                  for p in policy["keep_column_patterns"]) or any(
                      re.search(p, h)
                      for pats in policy["placeholder_columns"].values()
-                     for p in pats):
+                     for p in pats) or any(
+                         re.search(p, h)
+                         for p in policy.get(
+                             "account_value_headers",
+                             DEFAULT_POLICY[
+                                 "account_value_headers"])):
             signals += 1
     return signals, drops
 
@@ -1181,6 +1199,9 @@ def _is_header_label(cell, policy):
         return False
     patterns = (policy["drop_column_patterns"]
                 + policy["keep_column_patterns"]
+                + policy.get(
+                    "account_value_headers",
+                    DEFAULT_POLICY["account_value_headers"])
                 + [p for pats in
                    policy["placeholder_columns"].values()
                    for p in pats])
@@ -1192,6 +1213,23 @@ def _is_header_label(cell, policy):
                                + h[m.end():]).split()):
             return True
     return False
+
+
+def _collect_near_misses_masked(text, state, source):
+    """collect_near_misses with exact identifiers masked out
+    first, so a flag's context snippet never carries a valid
+    identifier sitting next to the near-miss — the
+    placeholder-column guarantee is that raw identifiers
+    reach neither vault.json nor report.md."""
+    parts, pos = [], 0
+    for span_start, span_end in sorted(exact_spans(text)):
+        if span_start < pos:
+            continue
+        parts.append(text[pos:span_start])
+        parts.append("[REDACTED]")
+        pos = span_end
+    parts.append(text[pos:])
+    collect_near_misses("".join(parts), state, source)
 
 
 def process_table(rows, state, source, use_presidio=False):
@@ -1467,12 +1505,38 @@ def process_table(rows, state, source, use_presidio=False):
                                     "source": source,
                                     "context": _snippet(
                                         value, m.start(), m.end())})
+                        # Masking whole must not swallow an
+                        # independent near-miss elsewhere in
+                        # the cell ("... 987654321012 SSN
+                        # 123-45-67B9" once shipped clean, flag
+                        # lost): collect from the non-account
+                        # remainder, account spans replaced by
+                        # the mask token so the number itself
+                        # never lands in a flag context.
+                        spans = sorted(
+                            [(g.start(), g.end())
+                             for g in grouped_all] + runs)
+                        remainder, pos = [], 0
+                        for span_start, span_end in spans:
+                            if span_start < pos:
+                                continue
+                            remainder.append(value[pos:span_start])
+                            remainder.append(
+                                state.mask("BANK_ACCOUNT"))
+                            pos = span_end
+                        remainder.append(value[pos:])
+                        _collect_near_misses_masked(
+                            "".join(remainder), state, source)
                         state.bump("BANK_ACCOUNT")
                         state.never_egress_found = True
                         cells.append(state.mask("BANK_ACCOUNT"))
                         continue
                 cls = never_egress_cls(value)
                 if cls:
+                    # Same lost-flag rule: a valid identifier
+                    # masking the cell does not dismiss an
+                    # independent near-miss beside it.
+                    _collect_near_misses_masked(value, state, source)
                     state.bump(cls)
                     state.never_egress_found = True
                     cells.append(state.mask(cls))
@@ -4242,6 +4306,96 @@ def selftest():
               and bool(egress_lint(
                   "| Checking Account () |\n|---|\n"
                   "| 987654321012 |\n", probe)))
+
+        # --- CodeRabbit review of 5b089aa: three checks ---
+        # 1. Numbered number-columns ("Account No1/No2",
+        # "Acct Number1", "Card No1") drop like the unnumbered
+        # forms, while "Account NOK" still only value-checks
+        # and numbered name columns ("Account 1", "Acct 2")
+        # mask numbers but keep names. 2. A qualified
+        # account-value header ("Checking Account (SEK)") is
+        # header evidence for title-row detection, so the
+        # valid ledger under it no longer stops. 3. A
+        # whole-cell mask in a placeholder column (account
+        # run, or a valid SSN) still collects an independent
+        # near-miss beside it and flag-and-blocks, with no
+        # raw identifier in packet, vault, or report.
+        (td / "numbered.csv").write_text(
+            "Account No1,Account No2,Acct Number1,Card No1,"
+            "Account 1,Acct 2,Account NOK,Amount\n"
+            "987654321012,987654321013,987654321014,"
+            "987654321015,987654321016,987654321017,"
+            "987654321018,10\n"
+            ",,,,Payroll,Operating,GL-101,20\n",
+            encoding="utf-8")
+        (td / "sektitle.csv").write_text(
+            "Checking Account (SEK),Type,Value\n"
+            "Bank Account,Debit,10\n"
+            "98765432,Debit,20\n",
+            encoding="utf-8")
+        (td / "holderflag.csv").write_text(
+            "Checking Account (Holder Name),Employee,Amount\n"
+            "Alice Exampleton 987654321012 SSN 123-45-67B9,"
+            "123-45-6789 123-45-67B9,10\n",
+            encoding="utf-8")
+        numbered_ok = True
+        for label, policy in (("default", None),
+                              ("schema",
+                               BASE / "schema-policy.json")):
+            st, probs = run([td / "numbered.csv"],
+                            td / f"outnumbered{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            pkt = (td / f"outnumbered{label}"
+                   / "packet.md").read_text(encoding="utf-8")
+            numbered_ok = numbered_ok and probs == [] and all(
+                v not in pkt for v in (
+                    "987654321012", "987654321013",
+                    "987654321014", "987654321015",
+                    "987654321016", "987654321017",
+                    "987654321018", "Account No1",
+                    "Account No2", "Acct Number1",
+                    "Card No1")) \
+                and "Account 1" in pkt and "Payroll" in pkt \
+                and "Operating" in pkt and "GL-101" in pkt \
+                and pkt.count("[BANK_ACCOUNT-REMOVED]") >= 3
+            st, probs = run([td / "sektitle.csv"],
+                            td / f"outsektitle{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            pkt = (td / f"outsektitle{label}"
+                   / "packet.md").read_text(encoding="utf-8")
+            numbered_ok = numbered_ok and probs == [] \
+                and "98765432" not in pkt \
+                and "Bank Account" in pkt \
+                and "[BANK_ACCOUNT-REMOVED]" in pkt
+            st, probs = run([td / "holderflag.csv"],
+                            td / f"outholderflag{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            out = td / f"outholderflag{label}"
+            pkt = (out / "packet.md").read_text(encoding="utf-8")
+            vault = (out / "vault.json").read_text(
+                encoding="utf-8")
+            report = (out / "report.md").read_text(
+                encoding="utf-8")
+            numbered_ok = numbered_ok and bool(probs) \
+                and any(nm["span"] == "123-45-67B9"
+                        for nm in st.near_misses) \
+                and all(v not in pkt and v not in vault
+                        and v not in report
+                        for v in ("987654321012",
+                                  "Alice Exampleton",
+                                  "123-45-6789"))
+        probe = State([], set(), DEFAULT_POLICY)
+        check("numbered headers drop/value-check, qualified "
+              "header is title evidence, masked placeholder "
+              "cells still flag near-misses (both policies "
+              "+ lint)",
+              numbered_ok
+              and bool(egress_lint(
+                  "| Account 1 |\n|---|\n| 987654321012 |\n",
+                  probe)))
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
