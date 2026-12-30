@@ -66,19 +66,21 @@ class State:
 
 DEFAULT_POLICY = {
     "drop_column_patterns": [
-        r"\bssn\b", r"social security", r"\bitin\b", r"\bein\b",
-        r"tax id", r"routing", r"bank account",
+        r"\bssns?\b", r"social security", r"\bitins?\b", r"\beins?\b",
+        r"tax id", r"routing", r"bank accounts?", r"\bbank accts?\b",
         r"account\s*(#|no\.?|number|num)", r"\bacct\s*(#|no\.?|number)",
-        r"card\s*(#|no\.?|number)", r"credit card",
+        r"card\s*(#|no\.?|number)", r"credit cards?",
     ],
     "placeholder_columns": {
-        "PERSON": [r"\bemployee\b", r"\bstaff\b", r"\bworker\b"],
-        "BUSINESS": [r"\bvendor\b", r"\bsupplier\b", r"\bpayee\b"],
-        "ENTITY": [r"\bcustomer\b", r"\bguest\b", r"\bclient\b",
+        "PERSON": [r"\bemployees?\b", r"\bstaff\b", r"\bworkers?\b"],
+        "BUSINESS": [r"\bvendors?\b", r"\bsuppliers?\b",
+                     r"\bpayees?\b"],
+        "ENTITY": [r"\bcustomers?\b", r"\bguests?\b", r"\bclients?\b",
                    r"\bname\b"],
-        "PHONE": [r"\bphone\b", r"\btelephone\b", r"\bmobile\b",
-                  r"\bcell\b"],
-        "EMAIL": [r"\bemail\b", r"e-mail"],
+        "PHONE": [r"\bphones?\b", r"\btelephones?\b", r"\bmobiles?\b",
+                  r"\bcells?\b"],
+        # normalize_header turns "E-mail" into "e mail".
+        "EMAIL": [r"\be ?mails?\b"],
     },
     "keep_column_patterns": [
         r"^account$", r"account name", r"\bamount\b", r"\bdate\b",
@@ -285,6 +287,19 @@ def redact_text(text, state, source):
     # run is as often an invoice or account reference. With context
     # and valid ranges they mask/placeholder like the separated
     # forms; with context and invalid ranges near-miss blocks them.
+    # Bank account with context first, before compact phone: an
+    # account number near "call" is still an account number, and
+    # masking it as a reversible phone placeholder would put a
+    # never-egress value in the vault.
+    def bank_sub(m):
+        digits = _digits(m.group(1))
+        if not (8 <= len(digits) <= 17):
+            return m.group()
+        state.bump("BANK_ACCOUNT")
+        state.never_egress_found = True
+        return m.group()[:m.start(1) - m.start()] + "[BANK_ACCOUNT-REMOVED]"
+    text = BANK_ACCOUNT_RE.sub(bank_sub, text)
+
     src = text
 
     def compact_id_sub(m):
@@ -315,16 +330,6 @@ def redact_text(text, state, source):
         return state.placeholder("PHONE", m.group())
     text = re.sub(r"\b1?(\d{3})(\d{3})(\d{4})\b",
                   compact_phone_sub, text)
-
-    # Bank account with context first (mask digits, keep context word).
-    def bank_sub(m):
-        digits = _digits(m.group(1))
-        if not (8 <= len(digits) <= 17):
-            return m.group()
-        state.bump("BANK_ACCOUNT")
-        state.never_egress_found = True
-        return m.group()[:m.start(1) - m.start()] + "[BANK_ACCOUNT-REMOVED]"
-    text = BANK_ACCOUNT_RE.sub(bank_sub, text)
 
     for cls, rx, validator, action in RECOGNIZERS:
         def sub(m, cls=cls, validator=validator, action=action):
@@ -539,6 +544,16 @@ def never_egress_cls(value):
             return "SSN"
         if itin_valid(d[:3], d[3:5], d[5:]):
             return "ITIN"
+    # Contextual compact form anywhere in the cell ("SSN 123456789"
+    # in an Employee column): the whole cell must not become a
+    # placeholder with the raw identifier in the vault.
+    for m in re.finditer(r"\b\d{9}\b", value):
+        d = m.group()
+        if _context(value, m.start(), m.end(), "SSN"):
+            if ssn_valid(d[:3], d[3:5], d[5:]):
+                return "SSN"
+            if itin_valid(d[:3], d[3:5], d[5:]):
+                return "ITIN"
     return None
 
 
@@ -762,22 +777,61 @@ def read_pdf_text(path):
                     "neither readable text nor a known non-text "
                     "payload — extraction could be incomplete, "
                     "stopping instead of guessing")
-        # Literal strings in Tj / TJ operators.
-        for sm in re.finditer(rb"\((?:\\.|[^()\\])*\)\s*(?:Tj|TJ|'|\")",
-                              raw):
-            texts.append(_pdf_unescape(sm.group()))
+        # Literal and hexadecimal strings in Tj / TJ operators.
+        # Reading only literals silently drops hex-encoded text
+        # (a whole paragraph can hide in <...> Tj).
+        for sm in re.finditer(
+                rb"(\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]+>)"
+                rb"\s*(?:Tj|'|\")", raw):
+            texts.append(_pdf_string(sm.group(1)))
         for am in re.finditer(rb"\[(.*?)\]\s*TJ", raw, re.S):
-            parts = re.findall(rb"\((?:\\.|[^()\\])*\)", am.group(1))
-            texts.append("".join(_pdf_unescape(p) for p in parts))
+            parts = re.findall(
+                rb"\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]+>",
+                am.group(1))
+            texts.append("".join(_pdf_string(p) for p in parts))
     text = "\n".join(t for t in texts if t.strip())
     return text if len(text.strip()) >= 20 else None
 
 
+def _pdf_string(raw):
+    """Decode one PDF string operand: <hex> or (literal)."""
+    if raw.startswith(b"<"):
+        digits = re.sub(rb"\s+", b"", raw[1:-1])
+        if len(digits) % 2:
+            digits += b"0"
+        return bytes.fromhex(digits.decode("ascii")).decode(
+            "latin-1", errors="replace")
+    return _pdf_unescape(raw)
+
+
 def _pdf_unescape(raw):
     s = raw[1:raw.rfind(b")")] if b")" in raw else raw
-    s = (s.replace(b"\\(", b"(").replace(b"\\)", b")")
-           .replace(b"\\\\", b"\\").replace(b"\\n", b"\n"))
-    return s.decode("latin-1", errors="replace")
+    out = bytearray()
+    i = 0
+    escapes = {ord("n"): 10, ord("r"): 13, ord("t"): 9,
+               ord("b"): 8, ord("f"): 12, ord("("): 40,
+               ord(")"): 41, ord("\\"): 92}
+    while i < len(s):
+        c = s[i]
+        if c != 92 or i + 1 >= len(s):  # not a backslash escape
+            out.append(c)
+            i += 1
+            continue
+        nxt = s[i + 1]
+        if 48 <= nxt <= 55:  # octal escape, up to 3 digits
+            j = i + 1
+            while j < len(s) and j < i + 4 and 48 <= s[j] <= 55:
+                j += 1
+            out.append(int(s[i + 1:j], 8) & 0xFF)
+            i = j
+        elif nxt in (10, 13):  # line continuation
+            i += 2
+            if nxt == 13 and i < len(s) and s[i] == 10:
+                i += 1
+        else:
+            out.append(escapes.get(nxt, nxt))
+            i += 2
+    return bytes(out).decode("latin-1", errors="replace")
 
 
 # ---------------------------------------------------------------- presidio (optional)
@@ -884,6 +938,13 @@ def egress_lint(packet, state):
                 r"(?<!\w)" + re.escape(original) + r"(?!\w)",
                 packet, re.I):
             problems.append(f"vault value still in packet ({ph})")
+    # Accumulated unresolved near-misses block even when the
+    # flagged value was removed from the packet (placeholder
+    # cells): flag-and-block is about the unresolved flag, not
+    # only about what survived into the packet bytes.
+    for nm in state.near_misses:
+        problems.append(f"unresolved near-miss {nm['tier']} "
+                        f"{nm['kind']}: {nm['span']!r}")
     # Unresolved near-misses re-detected on the packet itself.
     probe = State(state.deny, state.allow, state.policy)
     collect_near_misses(packet, probe, "packet")
@@ -980,13 +1041,24 @@ def build_report(state, sources, problems):
 
 def run(paths, out_dir, deny_path, allow_path, policy_path,
         use_presidio=False):
-    state = State(load_deny(deny_path), load_allow(allow_path),
-                  load_policy(policy_path))
-    # Invalidate any prior run's artifacts first: a failed run must
-    # not leave a stale clean packet/report/vault looking current.
+    # Reject input/output collisions before deleting anything:
+    # `redact.py packet.md --out .` must not unlink its source.
+    artifacts = {(out_dir / name).resolve()
+                 for name in ("packet.md", "report.md", "vault.json")}
+    for path in paths:
+        if Path(path).resolve() in artifacts:
+            raise ValueError(
+                f"{Path(path).name}: input is also an output "
+                f"artifact in {out_dir} — refusing to overwrite "
+                "the source; choose a different --out directory")
+    # Invalidate any prior run's artifacts before loading config:
+    # a failed run (missing deny-list included) must not leave a
+    # stale clean packet/report/vault looking current.
     out_dir.mkdir(parents=True, exist_ok=True)
     for name in ("packet.md", "report.md", "vault.json"):
         (out_dir / name).unlink(missing_ok=True)
+    state = State(load_deny(deny_path), load_allow(allow_path),
+                  load_policy(policy_path))
     sections = []
     for path in paths:
         # Filenames are packet metadata: redact like any other text.
@@ -1052,16 +1124,16 @@ def selftest():
 
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
-        (td / "payroll.csv").write_text(SELFTEST_CSV)
-        (td / "memo.txt").write_text(SELFTEST_TXT)
-        (td / "deny-list.txt").write_text(SELFTEST_DENY)
-        (td / "allow-list.txt").write_text("")
+        (td / "payroll.csv").write_text(SELFTEST_CSV, encoding="utf-8")
+        (td / "memo.txt").write_text(SELFTEST_TXT, encoding="utf-8")
+        (td / "deny-list.txt").write_text(SELFTEST_DENY, encoding="utf-8")
+        (td / "allow-list.txt").write_text("", encoding="utf-8")
         state, problems = run(
             [td / "payroll.csv", td / "memo.txt"], td / "out",
             td / "deny-list.txt", td / "allow-list.txt", None)
-        packet = (td / "out" / "packet.md").read_text()
-        report = (td / "out" / "report.md").read_text()
-        vault = json.loads((td / "out" / "vault.json").read_text())
+        packet = (td / "out" / "packet.md").read_text(encoding="utf-8")
+        report = (td / "out" / "report.md").read_text(encoding="utf-8")
+        vault = json.loads((td / "out" / "vault.json").read_text(encoding="utf-8"))
 
         for secret in NEVER_EGRESS_SECRETS:
             check(f"never-egress absent from packet: {secret}",
@@ -1095,11 +1167,11 @@ def selftest():
 
         # Dismiss every near-miss via allow-list -> lint must pass.
         (td / "allow-list.txt").write_text(
-            "\n".join(sorted(spans)) + "\n")
+            "\n".join(sorted(spans)) + "\n", encoding="utf-8")
         state2, problems2 = run(
             [td / "payroll.csv", td / "memo.txt"], td / "out2",
             td / "deny-list.txt", td / "allow-list.txt", None)
-        packet2 = (td / "out2" / "packet.md").read_text()
+        packet2 = (td / "out2" / "packet.md").read_text(encoding="utf-8")
         check("allow-list dismissals clear lint", problems2 == [])
         check("clean packet not marked DO NOT SEND",
               not packet2.startswith("# DO NOT SEND"))
@@ -1112,11 +1184,11 @@ def selftest():
             "SSN 123456789 and SSN 123 45 6789 and "
             "SSN 123\u201145\u20116789. ITIN 912701234. "
             "Card 3782 822463 10005. Call 2695550147. "
-            "routing 991000009. Bad card 3782 822463 10006.\n")
+            "routing 991000009. Bad card 3782 822463 10006.\n", encoding="utf-8")
         st, probs = run([td / "forms.txt"], td / "outf",
                         td / "deny-list.txt", td / "allow-list.txt",
                         None)
-        pkt = (td / "outf" / "packet.md").read_text()
+        pkt = (td / "outf" / "packet.md").read_text(encoding="utf-8")
         for secret in ("123456789", "123 45 6789", "912701234",
                        "3782 822463 10005", "2695550147"):
             check(f"compact/grouped form masked: {secret}",
@@ -1132,10 +1204,10 @@ def selftest():
         (td / "snake.csv").write_text(
             "account_number,employee_name,ITIN,Amount,"
             "jane@example.com\n"
-            "9876543210,Jane Example,912701234,10,x\n")
+            "9876543210,Jane Example,912701234,10,x\n", encoding="utf-8")
         run([td / "snake.csv"], td / "outs", td / "deny-list.txt",
             td / "allow-list.txt", None)
-        pkt = (td / "outs" / "packet.md").read_text()
+        pkt = (td / "outs" / "packet.md").read_text(encoding="utf-8")
         check("snake_case account_number dropped",
               "9876543210" not in pkt)
         check("ITIN column dropped", "912701234" not in pkt)
@@ -1144,21 +1216,21 @@ def selftest():
         check("metadata header email redacted",
               "jane@example.com" not in pkt)
 
-        (td / "alias.csv").write_text("Employee,Amount\nJane,10\n")
-        (td / "alias.txt").write_text("Jane Example approved it.\n")
+        (td / "alias.csv").write_text("Employee,Amount\nJane,10\n", encoding="utf-8")
+        (td / "alias.txt").write_text("Jane Example approved it.\n", encoding="utf-8")
         run([td / "alias.csv", td / "alias.txt"], td / "outa",
             td / "deny-list.txt", td / "allow-list.txt", None)
-        pkt = (td / "outa" / "packet.md").read_text()
+        pkt = (td / "outa" / "packet.md").read_text(encoding="utf-8")
         check("table alias shares prose placeholder",
               pkt.count("PERSON_1") >= 2 and "PERSON_2" not in pkt)
 
         (td / "ph.csv").write_text(
-            "Employee,Amount\n123-45-6789,10\n")
+            "Employee,Amount\n123-45-6789,10\n", encoding="utf-8")
         run([td / "ph.csv"], td / "outp", td / "deny-list.txt",
             td / "allow-list.txt", None)
-        pkt = (td / "outp" / "packet.md").read_text()
-        rep = (td / "outp" / "report.md").read_text()
-        vlt = (td / "outp" / "vault.json").read_text()
+        pkt = (td / "outp" / "packet.md").read_text(encoding="utf-8")
+        rep = (td / "outp" / "report.md").read_text(encoding="utf-8")
+        vlt = (td / "outp" / "vault.json").read_text(encoding="utf-8")
         check("never-egress in placeholder column masked",
               "[SSN-REMOVED]" in pkt)
         check("placeholder-column SSN absent from vault/report",
@@ -1169,7 +1241,7 @@ def selftest():
             "Jane SSN 123-45-6789 jane@example.com".encode("utf-16"))
         run([td / "memo16.txt"], td / "out16", td / "deny-list.txt",
             td / "allow-list.txt", None)
-        pkt = (td / "out16" / "packet.md").read_text()
+        pkt = (td / "out16" / "packet.md").read_text(encoding="utf-8")
         check("UTF-16 input decoded and redacted",
               "123-45-6789" not in pkt
               and "jane@example.com" not in pkt
@@ -1219,7 +1291,7 @@ def selftest():
                         '</sheetData></worksheet>')
         run([td / "book.xlsx"], td / "outxl", td / "deny-list.txt",
             td / "allow-list.txt", None)
-        pkt = (td / "outxl" / "packet.md").read_text()
+        pkt = (td / "outxl" / "packet.md").read_text(encoding="utf-8")
         check("xlsx absolute target + rich inline string read",
               "PERSON_1" in pkt and "10" in pkt)
         check("xlsx sheet-name metadata redacted",
@@ -1237,20 +1309,133 @@ def selftest():
             b"\nendstream\nendobj\n%%%%EOF\n")
         run([td / "doc.pdf"], td / "outpdf", td / "deny-list.txt",
             td / "allow-list.txt", None)
-        pkt = (td / "outpdf" / "packet.md").read_text()
+        pkt = (td / "outpdf" / "packet.md").read_text(encoding="utf-8")
         check("pdf compressed and unfiltered streams both read",
               "Compressed paragraph" in pkt
               and "Unfiltered revenue" in pkt)
 
-        # --presidio on a table must run or stop, never skip.
+        # --presidio on a table must actually invoke the pass on
+        # retained content, never silently skip it.
+        presidio_calls = []
+        real_presidio = globals()["presidio_flag_pass"]
+        globals()["presidio_flag_pass"] = (
+            lambda text, state: presidio_calls.append(text))
         try:
-            st, _ = run([td / "payroll.csv"], td / "outpr",
+            run([td / "payroll.csv"], td / "outpr",
+                td / "deny-list.txt", td / "allow-list.txt",
+                None, use_presidio=True)
+        finally:
+            globals()["presidio_flag_pass"] = real_presidio
+        check("presidio table pass invoked on retained content",
+              any("Payroll" in call for call in presidio_calls))
+
+        # --- CodeRabbit re-review of 869e7c0, one check each ---
+        (td / "bankphone.txt").write_text(
+            "Bank account 2695550147; call today.\n",
+            encoding="utf-8")
+        st, probs = run([td / "bankphone.txt"], td / "outbp",
                         td / "deny-list.txt", td / "allow-list.txt",
-                        None, use_presidio=True)
-            check("presidio table pass ran", True)
-        except SystemExit:
-            check("presidio table pass ran (stopped: not "
-                  "installed)", True)
+                        None)
+        pkt = (td / "outbp" / "packet.md").read_text(
+            encoding="utf-8")
+        vlt = (td / "outbp" / "vault.json").read_text(
+            encoding="utf-8")
+        check("bank account masked before compact phone",
+              "[BANK_ACCOUNT-REMOVED]" in pkt
+              and "2695550147" not in pkt and "2695550147" not in vlt
+              and st.never_egress_found and probs == [])
+
+        (td / "ctx.csv").write_text(
+            "Employee,Amount\nSSN 123456789,10\n", encoding="utf-8")
+        run([td / "ctx.csv"], td / "outctx", td / "deny-list.txt",
+            td / "allow-list.txt", None)
+        pkt = (td / "outctx" / "packet.md").read_text(
+            encoding="utf-8")
+        vlt = (td / "outctx" / "vault.json").read_text(
+            encoding="utf-8")
+        check("contextual compact SSN in placeholder cell masked",
+              "[SSN-REMOVED]" in pkt and "123456789" not in pkt
+              and "123456789" not in vlt)
+
+        (td / "nm.csv").write_text(
+            "Employee,Amount\n123-45-67B9,10\n", encoding="utf-8")
+        (td / "empty-allow.txt").write_text("", encoding="utf-8")
+        st, probs = run([td / "nm.csv"], td / "outnm",
+                        td / "deny-list.txt", td / "empty-allow.txt",
+                        None)
+        pkt = (td / "outnm" / "packet.md").read_text(
+            encoding="utf-8")
+        check("removed near-miss cell still blocks packet",
+              bool(st.near_misses) and bool(probs)
+              and pkt.startswith("# DO NOT SEND")
+              and "123-45-67B9" not in pkt)
+
+        hex_text = "Total revenue 99999 and SSN 123-45-6789".encode(
+            "latin-1").hex().encode("ascii")
+        (td / "hex.pdf").write_bytes(
+            b"%PDF-1.4\n1 0 obj\n<< /Length 200 >>\nstream\n"
+            b"BT (Opening paragraph text for length) Tj <" +
+            hex_text + b"> Tj "
+            b"(Octal SSN 123\\05545\\0556789 end) Tj ET\n"
+            b"endstream\nendobj\n%%EOF\n")
+        run([td / "hex.pdf"], td / "outhex", td / "deny-list.txt",
+            td / "allow-list.txt", None)
+        pkt = (td / "outhex" / "packet.md").read_text(
+            encoding="utf-8")
+        check("pdf hex string decoded and redacted",
+              "Total revenue 99999" in pkt
+              and "123-45-6789" not in pkt)
+        check("pdf octal escapes decoded before redaction",
+              "Octal SSN" in pkt and "123\\055" not in pkt)
+
+        (td / "plural.csv").write_text(
+            "SSNs,Bank Acct,Customers,Employees,E-mail,Account,"
+            "Account Name,Amount\n"
+            "123-45-6789,987654321098,Acme Customer,Jane Example,"
+            "Jane Example <jane@example.com>,Payroll,Operating,10\n",
+            encoding="utf-8")
+        run([td / "plural.csv"], td / "outpl", td / "deny-list.txt",
+            td / "allow-list.txt", None)
+        pkt = (td / "outpl" / "packet.md").read_text(
+            encoding="utf-8")
+        check("plural SSNs and Bank Acct columns dropped",
+              "123-45-6789" not in pkt
+              and "987654321098" not in pkt)
+        check("plural Customers/Employees placeholdered",
+              "Acme Customer" not in pkt and "ENTITY_1" in pkt
+              and "PERSON_1" in pkt)
+        check("E-mail column placeholdered whole-cell",
+              "Jane Example" not in pkt
+              and "jane@example.com" not in pkt
+              and "EMAIL_1" in pkt)
+        check("Account and Account Name columns kept",
+              "Payroll" in pkt and "Operating" in pkt)
+
+        # Input/output collision must not delete the source, and
+        # a config failure must still invalidate stale artifacts.
+        collide = td / "collide"
+        collide.mkdir()
+        (collide / "packet.md").write_text(
+            "source document\n", encoding="utf-8")
+        try:
+            run([collide / "packet.md"], collide,
+                td / "deny-list.txt", td / "allow-list.txt", None)
+            check("input/output collision rejected", False)
+        except ValueError:
+            check("input/output collision rejected",
+                  (collide / "packet.md").read_text(
+                      encoding="utf-8") == "source document\n")
+        stale_cfg = td / "outstalecfg"
+        stale_cfg.mkdir()
+        (stale_cfg / "packet.md").write_text(
+            "old clean packet", encoding="utf-8")
+        try:
+            run([td / "memo.txt"], stale_cfg, td / "nope.txt",
+                td / "allow-list.txt", None)
+        except ValueError:
+            pass
+        check("config failure removes stale packet",
+              not (stale_cfg / "packet.md").exists())
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
@@ -1264,7 +1449,7 @@ def selftest():
         # A failed run invalidates the previous run's packet.
         stale = td / "outstale"
         stale.mkdir()
-        (stale / "packet.md").write_text("old clean packet")
+        (stale / "packet.md").write_text("old clean packet", encoding="utf-8")
         try:
             run([td / "scan.pdf"], stale, td / "deny-list.txt",
                 td / "allow-list.txt", None)
