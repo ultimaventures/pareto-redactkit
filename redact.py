@@ -102,14 +102,14 @@ DEFAULT_POLICY = {
         "EMAIL": [r"\be ?mails?\b"],
     },
     "keep_column_patterns": [
-        r"^account(?:\s*\([^)]*\)"
+        r"^account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
         r"account name",
-        r"^acct(?:\s*\([^)]*\)"
+        r"^acct(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-        r"^checking account(?:\s*\([^)]*\)"
+        r"^checking account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-        r"^account id(?:\s*\([^)]*\)"
+        r"^account id(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
         r"gl account",
         r"\bamount\b", r"\bdate\b",
@@ -125,15 +125,17 @@ DEFAULT_POLICY = {
     # qualifier ("Checking Account (USD)", "Account ID USD")
     # does not change that mix; a holder/owner suffix does
     # (those columns placeholder as ENTITY), so the anchored
-    # aliases admit only the qualifier, never a name suffix.
-    "account_value_headers": [r"^account(?:\s*\([^)]*\)"
+    # aliases admit only a currency qualifier -- bare or
+    # parenthesised -- never a name suffix, parenthesised
+    # ("(Holder Name)") or not.
+    "account_value_headers": [r"^account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
                               r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
                               r"account name",
-                              r"^acct(?:\s*\([^)]*\)"
+                              r"^acct(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
                               r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-                              r"^checking account(?:\s*\([^)]*\)"
+                              r"^checking account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
                               r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-                              r"^account id(?:\s*\([^)]*\)"
+                              r"^account id(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
                               r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
                               r"gl account"],
 }
@@ -459,9 +461,15 @@ ACCOUNT_LABEL_CANDIDATE_RE = re.compile(
     r"[\s_:.#=/-]{0,4}(?![\s_:.#=/-])"
     r"(\d+(?:[.,/_ -]\d+)*)")
 
+# Whole-date exemption uses the account grammar's own date
+# constraints (plausible year, real month/day ranges): a
+# shape-only check exempted "9876-54-32" -- month 54, year
+# outside 1800-2199 -- as a date and shipped the account
+# number raw. The two-digit-year form keeps its month/day
+# ranges for the same reason.
 DATE_SHAPE_RE = re.compile(
-    r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$"
-    r"|^\d{1,2}/\d{1,2}/\d{2,4}$|^\d{1,2}-\d{1,2}-\d{4}$")
+    r"^(?:" + _DATE_CORE
+    + r"|(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01])/\d{2})$")
 
 # Grouped digit candidate joined by "/" or "," ("98765/43210",
 # "987,654,3210"): the account grammar's separators exclude
@@ -1359,14 +1367,14 @@ def process_table(rows, state, source, use_presidio=False):
                     re.search(p, normalize_header(h))
                     for p in state.policy.get(
                         "account_value_headers",
-                        [r"^account(?:\s*\([^)]*\)"
+                        [r"^account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
                          r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
                          r"account name",
-                         r"^acct(?:\s*\([^)]*\)"
+                         r"^acct(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
                          r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-                         r"^checking account(?:\s*\([^)]*\)"
+                         r"^checking account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
                          r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-                         r"^account id(?:\s*\([^)]*\)"
+                         r"^account id(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
                          r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
                          r"gl account"])):
                 # "Account" is kept for names (Payroll); an
@@ -1970,14 +1978,14 @@ def egress_lint(packet, state):
     # re-scan catching any other path into the packet.)
     account_headers = state.policy.get(
         "account_value_headers",
-        [r"^account(?:\s*\([^)]*\)"
+        [r"^account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
          r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
          r"account name",
-         r"^acct(?:\s*\([^)]*\)"
+         r"^acct(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
          r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-         r"^checking account(?:\s*\([^)]*\)"
+         r"^checking account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
          r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-         r"^account id(?:\s*\([^)]*\)"
+         r"^account id(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
          r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
          r"gl account"])
 
@@ -4030,6 +4038,69 @@ def selftest():
                   "| 12345678 12/34567890 |\n", probe))
               and egress_lint(
                   "| Account |\n|---|\n| 12/34567890 |\n",
+                  probe) == [])
+
+        # --- CodeRabbit review of c54ffa1: one check each ---
+        # 1. Parenthetical qualifiers are currency-only: a
+        # "(Holder Name)"/"(Customer)" suffix placeholders as
+        # ENTITY under both policies instead of riding the
+        # keep alias raw; "(USD)" still value-checks.
+        (td / "parenname.csv").write_text(
+            "Checking Account (Holder Name),"
+            "Account (Customer),Checking Account (USD),"
+            "Amount\n"
+            "Alice Exampleton,Bob Exampleton,987654321012,10\n",
+            encoding="utf-8")
+        paren_ok = True
+        for label, policy in (("default", None),
+                              ("schema",
+                               BASE / "schema-policy.json")):
+            st, probs = run([td / "parenname.csv"],
+                            td / f"outparen{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            pkt = (td / f"outparen{label}"
+                   / "packet.md").read_text(encoding="utf-8")
+            paren_ok = paren_ok and probs == [] and all(
+                v not in pkt for v in ("Alice Exampleton",
+                                       "Bob Exampleton",
+                                       "987654321012")) \
+                and "ENTITY_1" in pkt and "ENTITY_2" in pkt \
+                and "[BANK_ACCOUNT-REMOVED]" in pkt
+        check("parenthetical name qualifiers placeholder, "
+              "(USD) still masks (both policies)", paren_ok)
+
+        # 2. Invalid date-shaped account values mask: the
+        # whole-date exemption carries the account grammar's
+        # year/month/day constraints, so "9876-54-32" is an
+        # account number, while a real date survives; the
+        # lint blocks the raw value too.
+        (td / "invaliddate.csv").write_text(
+            "Account,Amount\n9876-54-32,10\n2026-12-01,20\n",
+            encoding="utf-8")
+        invalid_ok = True
+        for label, policy in (("default", None),
+                              ("schema",
+                               BASE / "schema-policy.json")):
+            st, probs = run([td / "invaliddate.csv"],
+                            td / f"outinvalid{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            pkt = (td / f"outinvalid{label}"
+                   / "packet.md").read_text(encoding="utf-8")
+            invalid_ok = invalid_ok and probs == [] \
+                and "9876-54-32" not in pkt \
+                and "[BANK_ACCOUNT-REMOVED]" in pkt \
+                and "2026-12-01" in pkt
+        probe = State([], set(), DEFAULT_POLICY)
+        check("invalid date-shaped account masks, valid date "
+              "kept (both policies + lint)",
+              invalid_ok
+              and bool(egress_lint(
+                  "| Account |\n|---|\n| 9876-54-32 |\n",
+                  probe))
+              and egress_lint(
+                  "| Account |\n|---|\n| 2026-12-01 |\n",
                   probe) == [])
 
         # Scanned PDF stops.
