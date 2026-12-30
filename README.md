@@ -70,8 +70,9 @@ with something on your system:
 1. **Schema column policy** (`schema-policy.json`) for CSV/XLSX:
    SSN/account/routing/tax-id columns dropped outright;
    employee/vendor/customer/name columns placeholdered; amounts,
-   dates, account *names* kept. Structure beats detection — prefer
-   exports over PDFs/screenshots.
+   dates, account *names* kept (XLSX date-formatted cells convert
+   from Excel serials to ISO dates). Structure beats detection —
+   prefer exports over PDFs/screenshots.
 2. **Deterministic recognizers**: SSN, ITIN, EIN, ABA routing
    (checksum), credit card (Luhn), bank account (context word
    required), email, phone, IP. Never-egress classes are

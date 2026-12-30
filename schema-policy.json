@@ -7,9 +7,9 @@
     "\\bitins?\\b",
     "\\beins?\\b",
     "\\btins?\\b",
-    "taxpayer id",
-    "federal id",
-    "tax id",
+    "taxpayer ?id",
+    "federal ?id",
+    "\\btax ?ids?\\b",
     "routing",
     "bank accounts?",
     "\\bbank accts?\\b",
@@ -48,6 +48,10 @@
   "keep_column_patterns": [
     "^account$",
     "account name",
+    "^acct$",
+    "checking account",
+    "account id",
+    "gl account",
     "\\bamount\\b",
     "\\bdate\\b",
     "\\bbalance\\b",
@@ -60,6 +64,10 @@
   ],
   "account_value_headers": [
     "^account$",
-    "account name"
+    "account name",
+    "^acct$",
+    "checking account",
+    "account id",
+    "gl account"
   ]
 }
