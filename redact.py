@@ -86,8 +86,8 @@ DEFAULT_POLICY = {
         r"\btax ?(ids?|identifi(cation|er)s?)\b",
         r"routing", r"bank accounts?",
         r"\bbank accts?\b",
-        r"account\s*(#|no\.?|number|num)",
-        r"\bacct\.?\s*(#|no\.?|number|num)",
+        r"account\s*(#|no\.?\b|number\b|num\b)",
+        r"\bacct\.?\s*(#|no\.?\b|number\b|num\b)",
         r"card\s*(#|no\.?|number)", r"credit cards?",
     ],
     "placeholder_columns": {
@@ -123,20 +123,21 @@ DEFAULT_POLICY = {
     # Account", "Account ID", and "GL Account" hold the same
     # mix of names, codes, and full account numbers. A trailing
     # qualifier ("Checking Account (USD)", "Account ID USD")
-    # does not change that mix; a holder/owner suffix does
-    # (those columns placeholder as ENTITY), so the anchored
-    # aliases admit only a currency qualifier -- bare or
-    # parenthesised -- never a name suffix, parenthesised
-    # ("(Holder Name)") or not.
-    "account_value_headers": [r"^account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
-                              r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+    # does not change that mix, so the value-check aliases admit
+    # ANY currency-code-shaped bare qualifier (SEK, NOK, USDC --
+    # not just the keep list) or any parenthetical qualifier:
+    # value-checking is the safety net and stays broad even
+    # where the keep rules above stay restricted to listed
+    # currencies, so a holder/name qualifier ("(Holder Name)",
+    # "(Customer)") still placeholders as ENTITY instead of
+    # riding the keep alias raw. process_table never lets the
+    # value check pre-empt a placeholder column, so a holder
+    # name next to a number masks whole, never retained.
+    "account_value_headers": [r"^account(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
                               r"account name",
-                              r"^acct(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
-                              r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-                              r"^checking account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
-                              r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-                              r"^account id(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
-                              r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+                              r"^acct(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
+                              r"^checking account(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
+                              r"^account id(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
                               r"gl account"],
 }
 
@@ -1363,19 +1364,18 @@ def process_table(rows, state, source, use_presidio=False):
             value = (value or "").strip()
             if action == "drop":
                 continue
-            if value and any(
+            # Placeholder columns skip the value check: their
+            # never-egress handling masks a name+number cell
+            # whole, where value-checking would retain the name.
+            if value and action != "placeholder" and any(
                     re.search(p, normalize_header(h))
                     for p in state.policy.get(
                         "account_value_headers",
-                        [r"^account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
-                         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+                        [r"^account(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
                          r"account name",
-                         r"^acct(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
-                         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-                         r"^checking account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
-                         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-                         r"^account id(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
-                         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+                         r"^acct(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
+                         r"^checking account(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
+                         r"^account id(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
                          r"gl account"])):
                 # "Account" is kept for names (Payroll); an
                 # account-number-shaped run anywhere in the cell
@@ -1978,15 +1978,11 @@ def egress_lint(packet, state):
     # re-scan catching any other path into the packet.)
     account_headers = state.policy.get(
         "account_value_headers",
-        [r"^account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
-         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+        [r"^account(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
          r"account name",
-         r"^acct(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
-         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-         r"^checking account(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
-         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
-         r"^account id(?:\s*\((?:usd|eur|gbp|cad|aud|chf|jpy)\)"
-         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+         r"^acct(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
+         r"^checking account(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
+         r"^account id(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
          r"gl account"])
 
     def md_cells(line):
@@ -4102,6 +4098,49 @@ def selftest():
               and egress_lint(
                   "| Account |\n|---|\n| 2026-12-01 |\n",
                   probe) == [])
+
+        # --- CodeRabbit review of 472e05a: one check ---
+        # Unlisted currency qualifiers (SEK/NOK/USDC) keep the
+        # broad account-value check under both policies and in
+        # the lint, while the restricted keep rules still let a
+        # "(Holder Name)" column placeholder -- including a
+        # name+number cell, which masks whole, never retained.
+        (td / "sek.csv").write_text(
+            "Checking Account (SEK),Account NOK,"
+            "Account ID (USDC),"
+            "Checking Account (Holder Name),Amount\n"
+            "987654321012,987654321013,987654321014,"
+            "Alice Exampleton,10\n"
+            "Payroll,Operating,GL-101,"
+            "Bob Exampleton 987654321015,20\n",
+            encoding="utf-8")
+        sek_ok = True
+        for label, policy in (("default", None),
+                              ("schema",
+                               BASE / "schema-policy.json")):
+            st, probs = run([td / "sek.csv"],
+                            td / f"outsek{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            pkt = (td / f"outsek{label}"
+                   / "packet.md").read_text(encoding="utf-8")
+            sek_ok = sek_ok and probs == [] and all(
+                v not in pkt for v in ("987654321012",
+                                       "987654321013",
+                                       "987654321014",
+                                       "987654321015",
+                                       "Alice Exampleton",
+                                       "Bob Exampleton")) \
+                and "ENTITY_1" in pkt \
+                and pkt.count("[BANK_ACCOUNT-REMOVED]") >= 3 \
+                and "Payroll" in pkt
+        probe = State([], set(), DEFAULT_POLICY)
+        check("unlisted currency qualifiers mask values (both "
+              "policies + lint), holder names placeholder",
+              sek_ok
+              and bool(egress_lint(
+                  "| Checking Account (SEK) |\n|---|\n"
+                  "| 987654321012 |\n", probe)))
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
