@@ -102,8 +102,16 @@ DEFAULT_POLICY = {
         "EMAIL": [r"\be ?mails?\b"],
     },
     "keep_column_patterns": [
-        r"^account$", r"account name", r"^acct$",
-        r"^checking account$", r"^account id$", r"gl account",
+        r"^account(?:\s*\([^)]*\)"
+        r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+        r"account name",
+        r"^acct(?:\s*\([^)]*\)"
+        r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+        r"^checking account(?:\s*\([^)]*\)"
+        r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+        r"^account id(?:\s*\([^)]*\)"
+        r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+        r"gl account",
         r"\bamount\b", r"\bdate\b",
         r"\bbalance\b", r"\bdebit\b", r"\bcredit\b", r"\bmemo\b",
         r"\bdescription\b", r"\bcategory\b", r"\bclass\b",
@@ -113,10 +121,21 @@ DEFAULT_POLICY = {
     # account-number-shaped cell under one of these is masked,
     # never kept on the header's say-so. "Acct", "Checking
     # Account", "Account ID", and "GL Account" hold the same
-    # mix of names, codes, and full account numbers.
-    "account_value_headers": [r"^account$", r"account name",
-                              r"^acct$", r"^checking account$",
-                              r"^account id$", r"gl account"],
+    # mix of names, codes, and full account numbers. A trailing
+    # qualifier ("Checking Account (USD)", "Account ID USD")
+    # does not change that mix; a holder/owner suffix does
+    # (those columns placeholder as ENTITY), so the anchored
+    # aliases admit only the qualifier, never a name suffix.
+    "account_value_headers": [r"^account(?:\s*\([^)]*\)"
+                              r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+                              r"account name",
+                              r"^acct(?:\s*\([^)]*\)"
+                              r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+                              r"^checking account(?:\s*\([^)]*\)"
+                              r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+                              r"^account id(?:\s*\([^)]*\)"
+                              r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+                              r"gl account"],
 }
 
 
@@ -458,6 +477,43 @@ def _grouped_account_matches(text):
     return [m for m in GROUPED_ACCOUNT_RE.finditer(text)
             if len(_digits(m.group())) >= 7
             and not DATE_SHAPE_RE.match(m.group())]
+
+
+def _uncovered_account_runs(text, covered):
+    """(start, end) account runs in text with the covered spans
+    subtracted. An exemption covers only its own span: in
+    "12345678 12/34567890" with the grouped candidate
+    allow-listed, the account run "12345678 12" overlaps the
+    exemption, but the uncovered prefix is still an independent
+    account number and must mask (or block in the lint) on its
+    own. A remainder under 8 digits, or a whole date, is not
+    an account run."""
+    runs = []
+    for m in ACCOUNT_RUN_RE.finditer(text):
+        segments = [(m.start(), m.end())]
+        for cov_start, cov_end in covered:
+            rest = []
+            for seg_start, seg_end in segments:
+                if cov_end <= seg_start or cov_start >= seg_end:
+                    rest.append((seg_start, seg_end))
+                    continue
+                if cov_start > seg_start:
+                    rest.append((seg_start, cov_start))
+                if cov_end < seg_end:
+                    rest.append((cov_end, seg_end))
+            segments = rest
+        for seg_start, seg_end in segments:
+            while seg_start < seg_end and \
+                    not text[seg_start].isdigit():
+                seg_start += 1
+            while seg_end > seg_start and \
+                    not text[seg_end - 1].isdigit():
+                seg_end -= 1
+            if len(_digits(text[seg_start:seg_end])) >= 8 and \
+                    not DATE_SHAPE_RE.match(
+                        text[seg_start:seg_end]):
+                runs.append((seg_start, seg_end))
+    return runs
 
 
 # Name boundaries for deny-list / vault matching, shared by
@@ -1303,8 +1359,15 @@ def process_table(rows, state, source, use_presidio=False):
                     re.search(p, normalize_header(h))
                     for p in state.policy.get(
                         "account_value_headers",
-                        [r"^account$", r"account name", r"^acct$",
-                         r"^checking account$", r"^account id$",
+                        [r"^account(?:\s*\([^)]*\)"
+                         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+                         r"account name",
+                         r"^acct(?:\s*\([^)]*\)"
+                         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+                         r"^checking account(?:\s*\([^)]*\)"
+                         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+                         r"^account id(?:\s*\([^)]*\)"
+                         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
                          r"gl account"])):
                 # "Account" is kept for names (Payroll); an
                 # account-number-shaped run anywhere in the cell
@@ -1320,22 +1383,25 @@ def process_table(rows, state, source, use_presidio=False):
                 grouped_all = _grouped_account_matches(value)
                 grouped = [m for m in grouped_all
                            if m.group() not in state.allow]
-                # Account runs overlapping a grouped candidate
-                # never mask separately: the candidate masks
-                # whole (or, allow-listed, stays whole), so no
-                # fragment survives either way.
-                runs = [m for m in ACCOUNT_RUN_RE.finditer(value)
-                        if not any(m.start() < g.end()
-                                   and g.start() < m.end()
-                                   for g in grouped_all)]
+                # The grouped candidate masks whole (or,
+                # allow-listed, stays whole), so no fragment of
+                # it survives either way -- but the exemption
+                # covers only its own span: an uncovered
+                # account-shaped remainder of an overlapping
+                # run ("12345678 12/34567890") masks separately.
+                runs = _uncovered_account_runs(
+                    value, [(g.start(), g.end())
+                            for g in grouped_all])
+                spans = sorted(
+                    [(g.start(), g.end()) for g in grouped]
+                    + runs)
                 masked, pos = [], 0
-                for m in sorted(grouped + runs,
-                                key=lambda m: m.start()):
-                    if m.start() < pos:
+                for span_start, span_end in spans:
+                    if span_start < pos:
                         continue
-                    masked.append(value[pos:m.start()])
+                    masked.append(value[pos:span_start])
                     masked.append(state.mask("BANK_ACCOUNT"))
-                    pos = m.end()
+                    pos = span_end
                 masked.append(value[pos:])
                 masked = "".join(masked)
                 for m in grouped:
@@ -1609,7 +1675,21 @@ def read_xlsx(path):
                                 serial = float(value)
                             except ValueError:
                                 serial = None
-                            if serial is not None:
+                            # Never convert a raw value that is
+                            # itself a never-egress identifier
+                            # (a valid ABA number misformatted
+                            # as elapsed time): the conversion
+                            # is reversible, so the identifier
+                            # would reach the packet encoded
+                            # instead of masked. Account-shaped
+                            # magnitudes (>= 8 digits, no
+                            # plausible duration or date serial)
+                            # stay raw for the same reason, so
+                            # downstream recognition sees them.
+                            if serial is not None and \
+                                    never_egress_cls(value) \
+                                    is None and \
+                                    serial < 10_000_000:
                                 converted = (
                                     _xlsx_elapsed_to_hms(serial)
                                     if int(c.get("s"))
@@ -1890,8 +1970,16 @@ def egress_lint(packet, state):
     # re-scan catching any other path into the packet.)
     account_headers = state.policy.get(
         "account_value_headers",
-        [r"^account$", r"account name", r"^acct$",
-         r"^checking account$", r"^account id$", r"gl account"])
+        [r"^account(?:\s*\([^)]*\)"
+         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+         r"account name",
+         r"^acct(?:\s*\([^)]*\)"
+         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+         r"^checking account(?:\s*\([^)]*\)"
+         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+         r"^account id(?:\s*\([^)]*\)"
+         r"|\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+         r"gl account"])
 
     def md_cells(line):
         # Split on unescaped pipes only: a cell containing \|
@@ -1921,16 +2009,16 @@ def egress_lint(packet, state):
             cells = md_cells(row_line)
             # An account run inside an allow-listed grouped
             # candidate ("12/34567890" dismissed whole) is
-            # part of the dismissed span, not a leak.
+            # part of the dismissed span, not a leak -- but
+            # only that span is exempt (see _run_leak).
             def _run_leak(cell):
-                allowed = [m for m in
+                # The allow-list exemption covers only the
+                # dismissed grouped span; an uncovered
+                # account-shaped remainder still leaks.
+                allowed = [(m.start(), m.end()) for m in
                            _grouped_account_matches(cell)
                            if m.group() in state.allow]
-                return any(not any(m.start() < g.end()
-                                   and g.start() < m.end()
-                                   for g in allowed)
-                           for m in
-                           ACCOUNT_RUN_RE.finditer(cell))
+                return bool(_uncovered_account_runs(cell, allowed))
 
             if any(j < len(cells) and _run_leak(cells[j])
                    for j in cols):
@@ -3853,6 +3941,96 @@ def selftest():
             encoding="utf-8")
         check("possessive deny match reports full variant",
               "PERSON_1: 1x — James" in rep and probs == [])
+
+        # --- CodeRabbit review of 034ca9a: one check each ---
+        # 1. Qualified account headers ("Checking Account
+        # (USD)") value-check like the exact aliases under
+        # both policies, in masking and in the lint; holder
+        # name columns still placeholder as ENTITY.
+        (td / "qualified.csv").write_text(
+            "Checking Account (USD),Account ID (USD),"
+            "Checking Account Holder Name,Amount\n"
+            "987654321012,987654321013,Alice Exampleton,10\n",
+            encoding="utf-8")
+        qualified_ok = True
+        for label, policy in (("default", None),
+                              ("schema",
+                               BASE / "schema-policy.json")):
+            st, probs = run([td / "qualified.csv"],
+                            td / f"outqualified{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            pkt = (td / f"outqualified{label}"
+                   / "packet.md").read_text(encoding="utf-8")
+            qualified_ok = qualified_ok and probs == [] and all(
+                v not in pkt for v in ("987654321012",
+                                       "987654321013",
+                                       "Alice Exampleton")) \
+                and "ENTITY_1" in pkt \
+                and pkt.count("[BANK_ACCOUNT-REMOVED]") == 2
+        probe = State([], set(), DEFAULT_POLICY)
+        check("qualified account headers mask values (both "
+              "policies + lint), holder names placeholder",
+              qualified_ok
+              and bool(egress_lint(
+                  "| Checking Account (USD) |\n|---|\n"
+                  "| 987654321012 |\n", probe)))
+
+        # 2. A never-egress identifier misformatted as XLSX
+        # elapsed time stays raw for recognition instead of
+        # converting to a reversible duration; a normal
+        # duration still converts.
+        write_raw_book(
+            "elapsedaba.xlsx",
+            '<row><c r="A1" t="inlineStr"><is><t>Reference</t>'
+            '</is></c><c r="B1" t="inlineStr"><is><t>Hours</t>'
+            '</is></c></row>'
+            '<row><c r="A2" s="2"><v>111000025</v></c>'
+            '<c r="B2" s="1"><v>1.5</v></c></row>',
+            elapsed_styles)
+        st, probs = run([td / "elapsedaba.xlsx"],
+                        td / "outelapsedaba",
+                        td / "deny-list.txt", td / "empty2.txt",
+                        None)
+        pkt = (td / "outelapsedaba"
+               / "packet.md").read_text(encoding="utf-8")
+        check("xlsx elapsed-formatted ABA masked, not encoded "
+              "as a duration; 1.5 stays 36:00:00",
+              "111000025" not in pkt
+              and "2664000600" not in pkt
+              and "36:00:00" in pkt and probs == [])
+
+        # 3. An allow-listed grouped candidate exempts only
+        # its own span: an independent account number before
+        # or after it masks, and the lint blocks it raw.
+        (td / "allowprefix.csv").write_text(
+            "Account,Amount\n"
+            "12345678 12/34567890,10\n"
+            "12/34567890 87654321,20\n",
+            encoding="utf-8")
+        (td / "allowprefix-allow.txt").write_text(
+            "12/34567890\n", encoding="utf-8")
+        st, probs = run([td / "allowprefix.csv"],
+                        td / "outallowprefix",
+                        td / "deny-list.txt",
+                        td / "allowprefix-allow.txt", None)
+        pkt = (td / "outallowprefix"
+               / "packet.md").read_text(encoding="utf-8")
+        probe = State([], {"12/34567890"}, DEFAULT_POLICY)
+        check("allow-listed grouped span exempts only itself; "
+              "independent prefix/suffix account masks, lint "
+              "blocks raw",
+              probs == []
+              and "12345678" not in pkt
+              and "87654321" not in pkt
+              and pkt.count("12/34567890") == 2
+              and pkt.count("[BANK_ACCOUNT-REMOVED]") == 2
+              and bool(egress_lint(
+                  "| Account |\n|---|\n"
+                  "| 12345678 12/34567890 |\n", probe))
+              and egress_lint(
+                  "| Account |\n|---|\n| 12/34567890 |\n",
+                  probe) == [])
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")

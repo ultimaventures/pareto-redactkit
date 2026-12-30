@@ -49,11 +49,11 @@
     ]
   },
   "keep_column_patterns": [
-    "^account$",
+    "^account(?:\\s*\\([^)]*\\)|\\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
     "account name",
-    "^acct$",
-    "^checking account$",
-    "^account id$",
+    "^acct(?:\\s*\\([^)]*\\)|\\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+    "^checking account(?:\\s*\\([^)]*\\)|\\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+    "^account id(?:\\s*\\([^)]*\\)|\\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
     "gl account",
     "\\bamount\\b",
     "\\bdate\\b",
@@ -66,11 +66,11 @@
     "\\bclass\\b"
   ],
   "account_value_headers": [
-    "^account$",
+    "^account(?:\\s*\\([^)]*\\)|\\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
     "account name",
-    "^acct$",
-    "^checking account$",
-    "^account id$",
+    "^acct(?:\\s*\\([^)]*\\)|\\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+    "^checking account(?:\\s*\\([^)]*\\)|\\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+    "^account id(?:\\s*\\([^)]*\\)|\\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
     "gl account"
   ]
 }
