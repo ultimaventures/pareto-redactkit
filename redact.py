@@ -43,6 +43,7 @@ class State:
         self.financial = False
         self.never_egress_found = False
         self.presidio_flags = []
+        self.presidio_ran = False
         self.warnings = []
 
     def placeholder(self, kind, value, canonical=None):
@@ -66,7 +67,9 @@ class State:
 
 DEFAULT_POLICY = {
     "drop_column_patterns": [
-        r"\bssns?\b", r"social security", r"\bitins?\b", r"\beins?\b",
+        r"\bssns?\b", r"social security", r"soc(ial)?\.? sec",
+        r"\bitins?\b", r"\beins?\b", r"\btins?\b", r"taxpayer id",
+        r"federal id",
         r"tax id", r"routing", r"bank accounts?", r"\bbank accts?\b",
         r"account\s*(#|no\.?|number|num)", r"\bacct\s*(#|no\.?|number)",
         r"card\s*(#|no\.?|number)", r"credit cards?",
@@ -87,6 +90,10 @@ DEFAULT_POLICY = {
         r"\bbalance\b", r"\bdebit\b", r"\bcredit\b", r"\bmemo\b",
         r"\bdescription\b", r"\bcategory\b", r"\bclass\b",
     ],
+    # Headers kept for their names (Payroll, Operating) whose cells
+    # are still value-checked: an account-number-shaped cell under
+    # one of these is masked, never kept on the header's say-so.
+    "account_value_headers": [r"^account$", r"account name"],
 }
 
 
@@ -237,9 +244,11 @@ def _digits(s):
     return re.sub(r"\D", "", s)
 
 
-# Separator class for identifier shapes: ASCII hyphen, space, and
-# the Unicode hyphens/dashes word processors substitute in.
-SEP = r"[- \u2010-\u2014\u2212]"
+# Separator class for identifier shapes: ASCII hyphen, dot, space,
+# non-breaking spaces, and the Unicode hyphens/dashes word
+# processors substitute in. A dotted EIN-shaped decimal masks too:
+# over-redacting a decimal is the safe side of that ambiguity.
+SEP = r"[-. \u00a0\u202f\u2010-\u2015\u2212]"
 
 RECOGNIZERS = [
     ("SSN", re.compile(rf"\b(\d{{3}}){SEP}(\d{{2}}){SEP}(\d{{4}})\b"),
@@ -248,8 +257,9 @@ RECOGNIZERS = [
      lambda m: itin_valid(*m.groups()), "mask"),
     ("EIN", re.compile(rf"\b\d{{2}}{SEP}\d{{7}}\b"), None, "mask"),
     ("CREDIT_CARD",
-     re.compile(r"\b(?:\d{4}[ -]){3}\d{4}\b"
-                r"|\b\d{4}[ -]\d{6}[ -]\d{4,5}\b|\b\d{13,19}\b"),
+     re.compile(rf"\b(?:\d{{4}}{SEP}){{3}}\d{{4}}\b"
+                rf"|\b\d{{4}}{SEP}\d{{6}}{SEP}\d{{4,5}}\b"
+                r"|\b\d{13,19}\b"),
      lambda m: 13 <= len(_digits(m.group())) <= 19
      and luhn_ok(_digits(m.group())), "mask"),
     ("ABA_ROUTING", re.compile(r"\b\d{9}\b"),
@@ -258,9 +268,9 @@ RECOGNIZERS = [
      re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
      None, "EMAIL"),
     ("PHONE",
-     re.compile(r"(?:\+?1[ .\-\u2010-\u2015\u2212]?)?"
-                r"(?:\(\d{3}\)[ .\-\u2010-\u2015\u2212]?|\b\d{3}[ .\-\u2010-\u2015\u2212])"
-                r"\d{3}[ .\-\u2010-\u2015\u2212]\d{4}\b"),
+     re.compile(rf"(?:\+?1{SEP}?)?"
+                rf"(?:\(\d{{3}}\){SEP}?|\b\d{{3}}{SEP})"
+                rf"\d{{3}}{SEP}\d{{4}}\b"),
      None, "PHONE"),
     ("IP", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
      lambda m: all(int(o) <= 255 for o in m.group().split(".")),
@@ -270,7 +280,8 @@ RECOGNIZERS = [
 # Bank account: digit run only with context word nearby (no checksum
 # exists; bare runs are amounts/invoice numbers).
 BANK_ACCOUNT_RE = re.compile(
-    r"(?i)\b(?:account|acct|a/c)\s*(?:#|no\.?|number|num)?\s*[:#]?\s*"
+    r"(?i)\b(?:account|acct|a/c)\s*(?:#|no\.?|number|num)?\s*"
+    r"(?:is\b|=)?\s*[:#]?\s*"
     r"(\d[\d -]{6,20}\d)\b")
 
 DATE_SHAPE_RE = re.compile(
@@ -287,49 +298,54 @@ def redact_text(text, state, source):
     # run is as often an invoice or account reference. With context
     # and valid ranges they mask/placeholder like the separated
     # forms; with context and invalid ranges near-miss blocks them.
-    # Bank account with context first, before compact phone: an
-    # account number near "call" is still an account number, and
-    # masking it as a reversible phone placeholder would put a
-    # never-egress value in the vault.
-    def bank_sub(m):
-        digits = _digits(m.group(1))
-        if not (8 <= len(digits) <= 17):
-            return m.group()
-        state.bump("BANK_ACCOUNT")
-        state.never_egress_found = True
-        return m.group()[:m.start(1) - m.start()] + "[BANK_ACCOUNT-REMOVED]"
-    text = BANK_ACCOUNT_RE.sub(bank_sub, text)
-
-    src = text
-
-    def compact_id_sub(m):
-        if not _context(src, m.start(), m.end(), "SSN"):
-            return m.group()
+    # Determine every contextual span from the ORIGINAL text
+    # before any replacement changes its length: masking a bank
+    # account first expands the text and can push a compact SSN's
+    # context word outside the window ("123456789 account
+    # 9876543210; xxxx SSN" once passed clean). Priority on
+    # overlap: bank account, then compact SSN/ITIN, then compact
+    # phone — an account number near "call" is still an account
+    # number, and masking it as a reversible phone placeholder
+    # would put a never-egress value in the vault.
+    candidates = []  # (start, priority, end, class, replacement_fn)
+    for m in BANK_ACCOUNT_RE.finditer(text):
+        if 8 <= len(_digits(m.group(1))) <= 17:
+            candidates.append((m.start(1), 0, m.end(1),
+                               "BANK_ACCOUNT",
+                               lambda: "[BANK_ACCOUNT-REMOVED]"))
+    for m in re.finditer(r"\b\d{9}\b", text):
+        if not _context(text, m.start(), m.end(), "SSN"):
+            continue
         d = m.group()
         if ssn_valid(d[:3], d[3:5], d[5:]):
-            state.bump("SSN")
-            state.never_egress_found = True
-            return "[SSN-REMOVED]"
-        if itin_valid(d[:3], d[3:5], d[5:]):
-            state.bump("ITIN")
-            state.never_egress_found = True
-            return "[ITIN-REMOVED]"
-        return m.group()
-    text = re.sub(r"\b\d{9}\b", compact_id_sub, text)
-
-    src = text
-
-    def compact_phone_sub(m):
-        if not _context(src, m.start(), m.end(), "PHONE"):
-            return m.group()
+            candidates.append((m.start(), 1, m.end(), "SSN",
+                               lambda: "[SSN-REMOVED]"))
+        elif itin_valid(d[:3], d[3:5], d[5:]):
+            candidates.append((m.start(), 1, m.end(), "ITIN",
+                               lambda: "[ITIN-REMOVED]"))
+    for m in re.finditer(r"\b1?(\d{3})(\d{3})(\d{4})\b", text):
+        if not _context(text, m.start(), m.end(), "PHONE"):
+            continue
         if m.group(1)[0] in "01" or m.group(2)[0] in "01":
-            return m.group()  # invalid NANP: near-miss flags it
+            continue  # invalid NANP: near-miss flags it
         if m.group() in state.allow:
-            return m.group()
-        state.bump("PHONE")
-        return state.placeholder("PHONE", m.group())
-    text = re.sub(r"\b1?(\d{3})(\d{3})(\d{4})\b",
-                  compact_phone_sub, text)
+            continue
+        candidates.append((m.start(), 2, m.end(), "PHONE",
+                           lambda v=m.group():
+                           state.placeholder("PHONE", v)))
+    candidates.sort(key=lambda c: (c[0], c[1]))
+    out, pos = [], 0
+    for start, _prio, end, cls, replacement in candidates:
+        if start < pos:
+            continue  # overlapped by a higher-priority span
+        out.append(text[pos:start])
+        state.bump(cls)
+        if _prio != 2:
+            state.never_egress_found = True
+        out.append(replacement())
+        pos = end
+    out.append(text[pos:])
+    text = "".join(out)
 
     for cls, rx, validator, action in RECOGNIZERS:
         def sub(m, cls=cls, validator=validator, action=action):
@@ -365,7 +381,8 @@ def redact_text(text, state, source):
 # ---------------------------------------------------------------- near-miss
 
 CONTEXT_WORDS = {
-    "SSN": r"ssn|social security|itin|tax id",
+    "SSN": r"ssn|social security|soc(ial)?\.? sec|itin|tax id|"
+           r"\btins?\b|taxpayer id|federal id",
     "ABA_ROUTING": r"routing|aba",
     "PHONE": r"phone|tel|mobile|call",
     "CREDIT_CARD": r"card|visa|mastercard|amex",
@@ -434,13 +451,13 @@ def collect_near_misses(text, state, source):
         ("SSN", re.compile(rf"\b[0-9A-Za-z]{{3}}{SEP}"
                            rf"[0-9A-Za-z]{{2}}{SEP}"
                            r"[0-9A-Za-z]{4}\b")),
-        ("PHONE", re.compile(r"\b[0-9A-Za-z]{3}[-. \u2010-\u2015\u2212]"
-                             r"[0-9A-Za-z]{3}[-. \u2010-\u2015\u2212]"
+        ("PHONE", re.compile(rf"\b[0-9A-Za-z]{{3}}{SEP}"
+                             rf"[0-9A-Za-z]{{3}}{SEP}"
                              r"[0-9A-Za-z]{4}\b")),
         ("CREDIT_CARD", re.compile(
-            r"\b[0-9A-Za-z]{4}[ -][0-9A-Za-z]{4}[ -]"
-            r"[0-9A-Za-z]{4}[ -][0-9A-Za-z]{4}\b"
-            r"|\b[0-9A-Za-z]{4}[ -][0-9A-Za-z]{6}[ -]"
+            rf"\b[0-9A-Za-z]{{4}}{SEP}[0-9A-Za-z]{{4}}{SEP}"
+            rf"[0-9A-Za-z]{{4}}{SEP}[0-9A-Za-z]{{4}}\b"
+            rf"|\b[0-9A-Za-z]{{4}}{SEP}[0-9A-Za-z]{{6}}{SEP}"
             r"[0-9A-Za-z]{4,5}\b")),
         ("EIN", re.compile(rf"\b[0-9A-Za-z]{{2}}{SEP}"
                            r"[0-9A-Za-z]{7}\b")),
@@ -469,8 +486,9 @@ def collect_near_misses(text, state, source):
                          r"(\d{4})\b", text):
         if not ssn_valid(*m.groups()) and not itin_valid(*m.groups()):
             add("N2", "SSN", m)  # separator-shaped: unconditional
-    for m in re.finditer(r"\b(?:\d{4}[ -]){3}\d{4}\b"
-                         r"|\b\d{4}[ -]\d{6}[ -]\d{4,5}\b", text):
+    for m in re.finditer(rf"\b(?:\d{{4}}{SEP}){{3}}\d{{4}}\b"
+                         rf"|\b\d{{4}}{SEP}\d{{6}}{SEP}\d{{4,5}}\b",
+                         text):
         if not luhn_ok(_digits(m.group())):
             add("N2", "CREDIT_CARD", m)  # grouped separators present
     for m in re.finditer(r"\b\d{9}\b", text):
@@ -488,10 +506,12 @@ def collect_near_misses(text, state, source):
             add("N2", "PHONE", m)  # compact, context, invalid NANP
 
     # N3: length-off-by-one, separators or context required.
-    for m in re.finditer(r"\b\d{3}-\d{2}-\d{3}\b|\b\d{3}-\d{2}-\d{5}\b",
+    for m in re.finditer(rf"\b\d{{3}}{SEP}\d{{2}}{SEP}\d{{3}}\b"
+                         rf"|\b\d{{3}}{SEP}\d{{2}}{SEP}\d{{5}}\b",
                          text):
         add("N3", "SSN", m)
-    for m in re.finditer(r"\b\d{3}[-. ]\d{3}[-. ]\d{3}\b", text):
+    for m in re.finditer(rf"\b\d{{3}}{SEP}\d{{3}}{SEP}\d{{3}}\b",
+                         text):
         add("N3", "PHONE", m)
     for m in re.finditer(r"\b\d{8}\b|\b\d{10}\b", text):
         if _context(text, m.start(), m.end(), "ABA_ROUTING"):
@@ -567,6 +587,39 @@ def resolve_deny(value, state):
     return None
 
 
+def _account_shaped(value):
+    """Whole cell is an account-number-shaped digit run (8-17
+    digits, separators allowed). Names like Payroll/Operating
+    are not; amounts under an Account header are not kept on
+    the header's say-so either."""
+    v = value.strip()
+    return bool(re.fullmatch(
+        r"\d[\d \-\u00a0\u202f\u2010-\u2014.]*\d", v)
+        and 8 <= len(_digits(v)) <= 17)
+
+
+def _header_signals(row, policy):
+    """(signal_count, drop_headers): cells matching any policy
+    pattern (drop, keep, or placeholder) — a real header row
+    matches several; a title or data row usually matches few."""
+    signals, drops = 0, set()
+    for cell in row:
+        h = normalize_header(cell or "")
+        if not h:
+            continue
+        if any(re.search(p, h)
+               for p in policy["drop_column_patterns"]):
+            signals += 1
+            drops.add(h)
+        elif any(re.search(p, h)
+                 for p in policy["keep_column_patterns"]) or any(
+                     re.search(p, h)
+                     for pats in policy["placeholder_columns"].values()
+                     for p in pats):
+            signals += 1
+    return signals, drops
+
+
 def process_table(rows, state, source, use_presidio=False):
     """rows: list[list[str]], first row header. Returns markdown."""
     if not rows:
@@ -574,6 +627,38 @@ def process_table(rows, state, source, use_presidio=False):
             presidio_flag_pass("", state)  # never silently skip
         return "_(empty table)_\n"
     header, body = rows[0], rows[1:]
+    # A title row before the real header disables the drop
+    # policy for every column under it ("Vendor Report,," over
+    # "Payee,Bank Acct,Amount" once shipped the account number
+    # clean). Fail closed: a label-like row in the first data
+    # rows carrying a drop header the first row lacks, where
+    # the first row has blank cells or fewer header signals,
+    # means row 1 is not the header.
+    head_signals, head_drops = _header_signals(header, state.policy)
+    for idx, row in enumerate(body[:3], start=2):
+        signals, drops = _header_signals(row, state.policy)
+        label_like = all(len(_digits(c or "")) < 5 for c in row)
+        if (label_like and drops - head_drops and signals >= 2
+                and (any(not (h or "").strip() for h in header)
+                     or signals > head_signals)):
+            raise ValueError(
+                f"{source}: row {idx} looks like the real header "
+                f"({', '.join(c for c in row if c)}) under a "
+                "title row — column policy would not apply. "
+                "Remove title rows so the header is row 1 and "
+                "re-run.")
+    # Extra non-blank cells beyond the header width would be
+    # silently discarded by the zip below; never drop data
+    # silently. (Trailing blank cells carry nothing; short
+    # rows pad.)
+    for idx, row in enumerate(body, start=2):
+        if len(row) > len(header) and any(
+                (c or "").strip() for c in row[len(header):]):
+            raise ValueError(
+                f"{source}: row {idx} has {len(row)} cells but "
+                f"the header has {len(header)} — extra cells "
+                "would be silently dropped. Fix the export "
+                "(title rows / stray delimiters) and re-run.")
     actions = [classify_column(h, state.policy) for h in header]
     for h, (action, kind) in zip(header, actions):
         if action == "drop":
@@ -600,9 +685,20 @@ def process_table(rows, state, source, use_presidio=False):
     for row in body:
         row = row + [""] * (len(header) - len(row))
         cells = []
-        for value, (action, kind) in zip(row, actions):
+        for value, (action, kind), h in zip(row, actions, header):
             value = (value or "").strip()
             if action == "drop":
+                continue
+            if value and _account_shaped(value) and any(
+                    re.search(p, normalize_header(h))
+                    for p in state.policy.get(
+                        "account_value_headers",
+                        [r"^account$", r"account name"])):
+                # "Account" is kept for names (Payroll); a cell
+                # that is itself an account number masks anyway.
+                state.bump("BANK_ACCOUNT")
+                state.never_egress_found = True
+                cells.append("[BANK_ACCOUNT-REMOVED]")
                 continue
             if action == "placeholder" and value:
                 cls = never_egress_cls(value)
@@ -793,14 +889,59 @@ def read_pdf_text(path):
     return text if len(text.strip()) >= 20 else None
 
 
+def _pdf_decode(data):
+    """Bytes of one PDF string -> text. PDF strings are
+    PDFDocEncoding (approximated as Latin-1) or UTF-16BE with a
+    BOM; UTF-16BE without a BOM also occurs. Decoding UTF-16
+    bytes as Latin-1 leaves NULs interleaved and every
+    recognizer blind ("123-45-6789" once reached the packet
+    NUL-separated), so: honour BOMs, detect NUL-alternating
+    UTF-16, and stop on any other NUL-bearing string rather
+    than guessing at an unsupported encoding."""
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        codec = "utf-32"
+    elif data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        codec = "utf-16"
+    elif b"\x00" in data:
+        codec = None
+        if len(data) % 2 == 0 and len(data) >= 4:
+            even, odd = data[0::2], data[1::2]
+            even_nul = even.count(0) / len(even)
+            odd_nul = odd.count(0) / len(odd)
+            if even_nul >= 0.8 and odd_nul <= 0.2:
+                codec = "utf-16-be"
+            elif odd_nul >= 0.8 and even_nul <= 0.2:
+                codec = "utf-16-le"
+        if codec is None:
+            raise ValueError(
+                "PDF string contains NUL bytes in an unsupported "
+                "encoding — extraction would be unreliable, "
+                "stopping instead of guessing. Export text/CSV "
+                "from the source system instead.")
+    else:
+        return data.decode("latin-1", errors="replace")
+    try:
+        text = data.decode(codec)
+    except UnicodeDecodeError:
+        raise ValueError(
+            f"PDF string cannot decode as {codec} — extraction "
+            "would be unreliable, stopping instead of guessing. "
+            "Export text/CSV from the source system instead.")
+    if "\x00" in text:
+        raise ValueError(
+            "PDF string still contains NUL characters after "
+            f"{codec} decoding — stopping instead of guessing. "
+            "Export text/CSV from the source system instead.")
+    return text
+
+
 def _pdf_string(raw):
     """Decode one PDF string operand: <hex> or (literal)."""
     if raw.startswith(b"<"):
         digits = re.sub(rb"\s+", b"", raw[1:-1])
         if len(digits) % 2:
             digits += b"0"
-        return bytes.fromhex(digits.decode("ascii")).decode(
-            "latin-1", errors="replace")
+        return _pdf_decode(bytes.fromhex(digits.decode("ascii")))
     return _pdf_unescape(raw)
 
 
@@ -831,7 +972,7 @@ def _pdf_unescape(raw):
         else:
             out.append(escapes.get(nxt, nxt))
             i += 2
-    return bytes(out).decode("latin-1", errors="replace")
+    return _pdf_decode(bytes(out))
 
 
 # ---------------------------------------------------------------- presidio (optional)
@@ -846,7 +987,9 @@ def presidio_flag_pass(text, state):
             "installed. Core v0 does not need it; install pinned "
             "presidio-analyzer + a spaCy model to enable flag-only NER.")
     engine = AnalyzerEngine()
-    for r in engine.analyze(text=text, language="en"):
+    results = engine.analyze(text=text, language="en")
+    state.presidio_ran = True
+    for r in results:
         state.presidio_flags.append(
             f"{r.entity_type} score={r.score:.2f} "
             f"span={text[r.start:r.end]!r}")
@@ -925,6 +1068,35 @@ def egress_lint(packet, state):
     for m in BANK_ACCOUNT_RE.finditer(packet):
         if 8 <= len(_digits(m.group(1))) <= 17:
             problems.append("never-egress BANK_ACCOUNT still in packet")
+    # Markdown tables in the packet: an account-number-shaped
+    # cell under an Account/Account Name header is a bank
+    # account number even though no label sits next to it in
+    # the packet text. (process_table masks these; this is the
+    # re-scan catching any other path into the packet.)
+    account_headers = state.policy.get(
+        "account_value_headers", [r"^account$", r"account name"])
+    lines = packet.splitlines()
+    for i, line in enumerate(lines[:-1]):
+        if not (line.startswith("|")
+                and re.fullmatch(r"\|[\s:|-]+\|", lines[i + 1])):
+            continue
+        header = [c.strip() for c in line.strip().strip("|").split("|")]
+        cols = [j for j, h in enumerate(header)
+                if any(re.search(p, normalize_header(h))
+                       for p in account_headers)]
+        if not cols:
+            continue
+        for row_line in lines[i + 2:]:
+            if not row_line.startswith("|"):
+                break
+            cells = [c.strip() for c in
+                     row_line.strip().strip("|").split("|")]
+            if any(j < len(cells) and _account_shaped(cells[j])
+                   for j in cols):
+                problems.append(
+                    "never-egress BANK_ACCOUNT still in packet "
+                    "(Account column)")
+                break
     for kind, canonical, variants in state.deny:
         for variant in variants:
             if variant in state.allow:
@@ -1015,6 +1187,11 @@ def build_report(state, sources, problems):
         lines += ["", "## Presidio flag-only candidates (review; "
                   "not auto-redacted)", ""]
         lines += [f"- {f}" for f in state.presidio_flags]
+    elif state.presidio_ran:
+        lines += ["", "## NER pass", "",
+                  "- Presidio ran; no candidates flagged. That is "
+                  "not a clearance — unknown names still rely on "
+                  "the deny-list + your read of packet.md."]
     else:
         lines += ["", "## NER pass", "",
                   "- Not run (v0 core). Unknown names rely on the "
@@ -1436,6 +1613,185 @@ def selftest():
             pass
         check("config failure removes stale packet",
               not (stale_cfg / "packet.md").exists())
+
+        # --- CodeRabbit review of b808f76, one check each ---
+        (td / "empty2.txt").write_text("", encoding="utf-8")
+
+        # 1. UTF-16BE PDF hex string (BOM and bare) decodes
+        # before recognition; NUL-bearing unsupported stops.
+        for label, raw in (
+                ("bom", b"\xfe\xff" + "Opening paragraph SSN "
+                 "123-45-6789 total revenue".encode("utf-16-be")),
+                ("bare", "Opening paragraph SSN 123-45-6789 "
+                 "total revenue".encode("utf-16-be"))):
+            (td / f"u16{label}.pdf").write_bytes(
+                b"%PDF-1.4\n1 0 obj\n<< /Length 9 >>\nstream\n"
+                b"BT <" + raw.hex().encode("ascii") +
+                b"> Tj ET\nendstream\nendobj\n%%EOF\n")
+            run([td / f"u16{label}.pdf"], td / f"outu16{label}",
+                td / "deny-list.txt", td / "empty2.txt", None)
+            pkt = (td / f"outu16{label}" / "packet.md").read_text(
+                encoding="utf-8")
+            check(f"pdf UTF-16BE hex ({label}) decoded+redacted",
+                  "Opening paragraph" in pkt
+                  and "123-45-6789" not in pkt
+                  and "\x00" not in pkt)
+        (td / "nul.pdf").write_bytes(
+            b"%PDF-1.4\n1 0 obj\n<< /Length 9 >>\nstream\n"
+            b"BT (Opening paragraph text here) Tj <4100420043> Tj "
+            b"ET\nendstream\nendobj\n%%EOF\n")
+        try:
+            run([td / "nul.pdf"], td / "outnul",
+                td / "deny-list.txt", td / "empty2.txt", None)
+            check("pdf unsupported NUL string stops", False)
+        except ValueError:
+            check("pdf unsupported NUL string stops", True)
+
+        # 2. Context judged on original text: bank masking must
+        # not push the SSN context word out of the window.
+        (td / "ctxlen.txt").write_text(
+            "123456789 account 9876543210; xxxx SSN\n",
+            encoding="utf-8")
+        st, probs = run([td / "ctxlen.txt"], td / "outctxlen",
+                        td / "deny-list.txt", td / "empty2.txt",
+                        None)
+        pkt = (td / "outctxlen" / "packet.md").read_text(
+            encoding="utf-8")
+        check("compact SSN context judged pre-replacement",
+              "[SSN-REMOVED]" in pkt
+              and "[BANK_ACCOUNT-REMOVED]" in pkt
+              and "123456789" not in pkt
+              and "9876543210" not in pkt and probs == [])
+
+        # 3 + 8. Tax-id headers drop and Account values mask,
+        # under BOTH the built-in defaults and schema-policy.json;
+        # account names survive.
+        (td / "tax.csv").write_text(
+            "TIN,Taxpayer ID,Federal ID,Soc Sec No,Account,Amount\n"
+            "123456789,234567891,345678912,456789123,9876543210,10\n"
+            "123456789,234567891,345678912,456789123,Payroll,10\n"
+            "123456789,234567891,345678912,456789123,Operating,10\n",
+            encoding="utf-8")
+        for label, policy in (("default", None),
+                              ("schema", BASE / "schema-policy.json")):
+            st, probs = run([td / "tax.csv"], td / f"outtax{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            pkt = (td / f"outtax{label}" / "packet.md").read_text(
+                encoding="utf-8")
+            check(f"tax-id headers dropped ({label} policy)",
+                  all(v not in pkt for v in (
+                      "123456789", "234567891", "345678912",
+                      "456789123")))
+            check(f"Account number-shaped cell masked ({label})",
+                  "9876543210" not in pkt
+                  and "[BANK_ACCOUNT-REMOVED]" in pkt
+                  and "Payroll" in pkt and "Operating" in pkt
+                  and probs == [])
+        probe = State([], set(), DEFAULT_POLICY)
+        check("egress lint flags Account-column number in packet",
+              bool(egress_lint(
+                  "| Account | Amount |\n|---|---|\n"
+                  "| 9876543210 | 10 |\n", probe)))
+
+        # 4. Extra non-blank cells beyond header width stop;
+        # trailing blank cells do not.
+        (td / "wide.csv").write_text(
+            "Employee,Amount\nJane Example,10,9876543210\n",
+            encoding="utf-8")
+        try:
+            run([td / "wide.csv"], td / "outwide",
+                td / "deny-list.txt", td / "empty2.txt", None)
+            check("row wider than header stops", False)
+        except ValueError:
+            check("row wider than header stops", True)
+        (td / "wideblank.csv").write_text(
+            "Employee,Amount\nJane Example,10,\n",
+            encoding="utf-8")
+        st, probs = run([td / "wideblank.csv"], td / "outwideblank",
+                        td / "deny-list.txt", td / "empty2.txt",
+                        None)
+        check("trailing blank extra cell tolerated", probs == [])
+
+        # 5. "Bank account number is ..." masks in prose and in
+        # a placeholder column (never reaches the vault).
+        (td / "bankis.txt").write_text(
+            "Bank account number is 9876543210.\n",
+            encoding="utf-8")
+        (td / "bankis.csv").write_text(
+            "Employee,Amount\n"
+            "Bank account number is 9876543210,10\n",
+            encoding="utf-8")
+        st, probs = run([td / "bankis.txt", td / "bankis.csv"],
+                        td / "outbankis", td / "deny-list.txt",
+                        td / "empty2.txt", None)
+        pkt = (td / "outbankis" / "packet.md").read_text(
+            encoding="utf-8")
+        vlt = (td / "outbankis" / "vault.json").read_text(
+            encoding="utf-8")
+        check("'account number is' form masked everywhere",
+              pkt.count("[BANK_ACCOUNT-REMOVED]") == 2
+              and "9876543210" not in pkt
+              and "9876543210" not in vlt and probs == [])
+
+        # 6. Dot / NBSP / narrow-NBSP / en-dash separators.
+        (td / "seps.txt").write_text(
+            "SSN 123.45.6789 and 123\u00a045\u00a06789 and "
+            "123\u202f45\u202f6789. "
+            "Card 4111\u20131111\u20131111\u20131111 and "
+            "4111.1111.1111.1111. EIN 12.3456789.\n",
+            encoding="utf-8")
+        st, probs = run([td / "seps.txt"], td / "outseps",
+                        td / "deny-list.txt", td / "empty2.txt",
+                        None)
+        pkt = (td / "outseps" / "packet.md").read_text(
+            encoding="utf-8")
+        check("dotted/NBSP SSN, en-dash/dotted card, dotted EIN "
+              "masked",
+              all(v not in pkt for v in (
+                  "123.45.6789", "123\u00a045\u00a06789",
+                  "123\u202f45\u202f6789",
+                  "4111\u20131111", "4111.1111", "12.3456789"))
+              and probs == [])
+
+        # 7. Title row before the real header stops the run;
+        # the account number never reaches a packet.
+        (td / "title.csv").write_text(
+            "Vendor Report,,\nPayee,Bank Acct,Amount\n"
+            "Acme,9876543210,10\n", encoding="utf-8")
+        try:
+            run([td / "title.csv"], td / "outtitle",
+                td / "deny-list.txt", td / "empty2.txt", None)
+            check("title row before header stops", False)
+        except ValueError as e:
+            check("title row before header stops",
+                  "header" in str(e)
+                  and not (td / "outtitle" / "packet.md").exists())
+
+        # 9. Presidio ran with no candidates reports as ran,
+        # not "Not run"; not-run still reports as not run.
+        import types
+        fake = types.ModuleType("presidio_analyzer")
+        fake.AnalyzerEngine = lambda: types.SimpleNamespace(
+            analyze=lambda text, language: [])
+        saved = sys.modules.get("presidio_analyzer")
+        sys.modules["presidio_analyzer"] = fake
+        try:
+            st = State([], set(), DEFAULT_POLICY)
+            presidio_flag_pass("nothing here", st)
+        finally:
+            if saved is None:
+                del sys.modules["presidio_analyzer"]
+            else:
+                sys.modules["presidio_analyzer"] = saved
+        rep = build_report(st, ["x.txt"], [])
+        check("presidio ran/no candidates reported as ran",
+              st.presidio_ran and "Presidio ran" in rep
+              and "Not run" not in rep)
+        rep = build_report(State([], set(), DEFAULT_POLICY),
+                           ["x.txt"], [])
+        check("presidio not run still reported not run",
+              "Not run (v0 core)" in rep)
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")

@@ -1,10 +1,14 @@
 {
-  "_comment": "Column rules for CSV/XLSX. Drop wins, then keep, then placeholder. Edit patterns to match your exports; defaults in redact.py apply to any key omitted.",
+  "_comment": "Column rules for CSV/XLSX. Drop wins, then keep, then placeholder. account_value_headers are kept for account names (Payroll), but a cell that is itself an account number is masked. Edit patterns to match your exports; defaults in redact.py apply to any key omitted.",
   "drop_column_patterns": [
     "\\bssns?\\b",
     "social security",
+    "soc(ial)?\\.? sec",
     "\\bitins?\\b",
     "\\beins?\\b",
+    "\\btins?\\b",
+    "taxpayer id",
+    "federal id",
     "tax id",
     "routing",
     "bank accounts?",
@@ -53,5 +57,9 @@
     "\\bdescription\\b",
     "\\bcategory\\b",
     "\\bclass\\b"
+  ],
+  "account_value_headers": [
+    "^account$",
+    "account name"
   ]
 }
