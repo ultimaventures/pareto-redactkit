@@ -86,9 +86,9 @@ DEFAULT_POLICY = {
         r"\btax ?(ids?|identifi(cation|er)s?)\b",
         r"routing", r"bank accounts?",
         r"\bbank accts?\b",
-        r"account\s*(#|no\.?\b|number\b|num\b)",
-        r"\bacct\.?\s*(#|no\.?\b|number\b|num\b)",
-        r"card\s*(#|no\.?|number)", r"credit cards?",
+        r"account\s*(#|no\.?\b|numbers?\b|num\b)",
+        r"\bacct\.?\s*(#|no\.?\b|numbers?\b|num\b)",
+        r"card\s*(#|no\.?|numbers?)", r"credit cards?",
     ],
     "placeholder_columns": {
         "PERSON": [r"\bemployees?\b", r"\bstaff\b", r"\bworkers?\b"],
@@ -130,14 +130,17 @@ DEFAULT_POLICY = {
     # where the keep rules above stay restricted to listed
     # currencies, so a holder/name qualifier ("(Holder Name)",
     # "(Customer)") still placeholders as ENTITY instead of
-    # riding the keep alias raw. process_table never lets the
-    # value check pre-empt a placeholder column, so a holder
-    # name next to a number masks whole, never retained.
-    "account_value_headers": [r"^account(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
+    # riding the keep alias raw. An empty qualifier ("Checking
+    # Account ()") counts too. In a placeholder column under
+    # one of these headers, process_table runs the account
+    # checks before placeholdering, so a holder name next to
+    # a number masks whole -- never retained, and never stored
+    # in the vault or report.
+    "account_value_headers": [r"^account(?:\s*\(.*\)|\s+[a-z]{2,4})?$",
                               r"account name",
-                              r"^acct(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
-                              r"^checking account(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
-                              r"^account id(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
+                              r"^acct(?:\s*\(.*\)|\s+[a-z]{2,4})?$",
+                              r"^checking account(?:\s*\(.*\)|\s+[a-z]{2,4})?$",
+                              r"^account id(?:\s*\(.*\)|\s+[a-z]{2,4})?$",
                               r"gl account"],
 }
 
@@ -1364,19 +1367,14 @@ def process_table(rows, state, source, use_presidio=False):
             value = (value or "").strip()
             if action == "drop":
                 continue
-            # Placeholder columns skip the value check: their
-            # never-egress handling masks a name+number cell
-            # whole, where value-checking would retain the name.
+            # Placeholder columns skip this value check (it would
+            # retain the name text); the placeholder branch below
+            # runs the same account checks and masks whole.
             if value and action != "placeholder" and any(
                     re.search(p, normalize_header(h))
                     for p in state.policy.get(
                         "account_value_headers",
-                        [r"^account(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
-                         r"account name",
-                         r"^acct(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
-                         r"^checking account(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
-                         r"^account id(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
-                         r"gl account"])):
+                        DEFAULT_POLICY["account_value_headers"])):
                 # "Account" is kept for names (Payroll); an
                 # account-number-shaped run anywhere in the cell
                 # ("Checking 987654321012") masks anyway, keeping
@@ -1435,6 +1433,44 @@ def process_table(rows, state, source, use_presidio=False):
                     cells.append(retained)
                     continue
             if action == "placeholder" and value:
+                # A placeholder column under an account-value
+                # header ("Checking Account (Holder Name)") can
+                # carry "Alice Exampleton 987654321012": the
+                # bare run has no account keyword for
+                # never_egress_cls to catch, so placeholdering
+                # would store the full number in vault.json and
+                # report.md. Run the account checks first and
+                # mask whole (name not retained); grouped
+                # candidates flag-and-block as near-misses,
+                # allow-listed spans stay exempt.
+                if any(re.search(p, normalize_header(h))
+                       for p in state.policy.get(
+                           "account_value_headers",
+                           DEFAULT_POLICY["account_value_headers"])):
+                    grouped_all = _grouped_account_matches(value)
+                    grouped = [m for m in grouped_all
+                               if m.group() not in state.allow]
+                    runs = _uncovered_account_runs(
+                        value, [(g.start(), g.end())
+                                for g in grouped_all])
+                    if grouped or runs:
+                        for m in grouped:
+                            digits = len(_digits(m.group()))
+                            if not any(nm["span"] == m.group()
+                                       and nm["source"] == source
+                                       for nm in state.near_misses):
+                                state.near_misses.append({
+                                    "tier": "N3" if digits == 7
+                                            else "N2",
+                                    "kind": "BANK_ACCOUNT",
+                                    "span": m.group(),
+                                    "source": source,
+                                    "context": _snippet(
+                                        value, m.start(), m.end())})
+                        state.bump("BANK_ACCOUNT")
+                        state.never_egress_found = True
+                        cells.append(state.mask("BANK_ACCOUNT"))
+                        continue
                 cls = never_egress_cls(value)
                 if cls:
                     state.bump(cls)
@@ -1978,12 +2014,7 @@ def egress_lint(packet, state):
     # re-scan catching any other path into the packet.)
     account_headers = state.policy.get(
         "account_value_headers",
-        [r"^account(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
-         r"account name",
-         r"^acct(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
-         r"^checking account(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
-         r"^account id(?:\s*\(.+\)|\s+[a-z]{2,4})?$",
-         r"gl account"])
+        DEFAULT_POLICY["account_value_headers"])
 
     def md_cells(line):
         # Split on unescaped pipes only: a cell containing \|
@@ -4140,6 +4171,76 @@ def selftest():
               sek_ok
               and bool(egress_lint(
                   "| Checking Account (SEK) |\n|---|\n"
+                  "| 987654321012 |\n", probe)))
+
+        # --- CodeRabbit review of 9ab6005: three checks ---
+        # 1. Plural "Account Numbers"/"Acct Numbers" headers
+        # drop like the singular (the word boundary that keeps
+        # "Account NOK" out of "no" stays). 2. An empty
+        # parenthetical qualifier ("Checking Account ()")
+        # still value-checks. 3. A name+number cell in a
+        # placeholder column under an account-value header
+        # masks whole: the number reaches neither packet,
+        # vault.json, nor report.md; a grouped candidate
+        # there flag-and-blocks as a near-miss.
+        (td / "plural.csv").write_text(
+            "Account Numbers,Acct Numbers,Card Numbers,"
+            "Checking Account (),"
+            "Checking Account (Holder Name),Amount\n"
+            "987654321012,987654321013,987654321014,"
+            "987654321015,Alice Exampleton 987654321016,10\n"
+            ",,,,Bob Exampleton,20\n",
+            encoding="utf-8")
+        (td / "groupedholder.csv").write_text(
+            "Checking Account (Holder Name),Amount\n"
+            "Alice Exampleton 98765/43210,10\n",
+            encoding="utf-8")
+        plural_ok = True
+        for label, policy in (("default", None),
+                              ("schema",
+                               BASE / "schema-policy.json")):
+            st, probs = run([td / "plural.csv"],
+                            td / f"outplural{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            out = td / f"outplural{label}"
+            pkt = (out / "packet.md").read_text(encoding="utf-8")
+            vault = (out / "vault.json").read_text(
+                encoding="utf-8")
+            report = (out / "report.md").read_text(
+                encoding="utf-8")
+            plural_ok = plural_ok and probs == [] and all(
+                v not in pkt and v not in vault
+                and v not in report
+                for v in ("987654321012", "987654321013",
+                          "987654321014", "987654321015",
+                          "987654321016", "Alice Exampleton")) \
+                and "Account Numbers" not in pkt \
+                and pkt.count("[BANK_ACCOUNT-REMOVED]") >= 2 \
+                and "ENTITY_1" in pkt \
+                and "Bob Exampleton" not in pkt
+            st, probs = run([td / "groupedholder.csv"],
+                            td / f"outgrouped{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            out = td / f"outgrouped{label}"
+            pkt = (out / "packet.md").read_text(encoding="utf-8")
+            vault = (out / "vault.json").read_text(
+                encoding="utf-8")
+            report = (out / "report.md").read_text(
+                encoding="utf-8")
+            plural_ok = plural_ok and bool(probs) \
+                and "98765/43210" not in pkt \
+                and "98765/43210" not in vault \
+                and "Alice Exampleton" not in pkt \
+                and "[BANK_ACCOUNT-REMOVED]" in pkt
+        probe = State([], set(), DEFAULT_POLICY)
+        check("plural number headers drop, empty qualifier "
+              "masks, holder name+number never vaulted "
+              "(both policies + lint)",
+              plural_ok
+              and bool(egress_lint(
+                  "| Checking Account () |\n|---|\n"
                   "| 987654321012 |\n", probe)))
 
         # Scanned PDF stops.

@@ -16,9 +16,9 @@
     "routing",
     "bank accounts?",
     "\\bbank accts?\\b",
-    "account\\s*(#|no\\.?\\b|number\\b|num\\b)",
-    "\\bacct\\.?\\s*(#|no\\.?\\b|number\\b|num\\b)",
-    "card\\s*(#|no\\.?|number)",
+    "account\\s*(#|no\\.?\\b|numbers?\\b|num\\b)",
+    "\\bacct\\.?\\s*(#|no\\.?\\b|numbers?\\b|num\\b)",
+    "card\\s*(#|no\\.?|numbers?)",
     "credit cards?"
   ],
   "placeholder_columns": {
@@ -66,11 +66,11 @@
     "\\bclass\\b"
   ],
   "account_value_headers": [
-    "^account(?:\\s*\\(.+\\)|\\s+[a-z]{2,4})?$",
+    "^account(?:\\s*\\(.*\\)|\\s+[a-z]{2,4})?$",
     "account name",
-    "^acct(?:\\s*\\(.+\\)|\\s+[a-z]{2,4})?$",
-    "^checking account(?:\\s*\\(.+\\)|\\s+[a-z]{2,4})?$",
-    "^account id(?:\\s*\\(.+\\)|\\s+[a-z]{2,4})?$",
+    "^acct(?:\\s*\\(.*\\)|\\s+[a-z]{2,4})?$",
+    "^checking account(?:\\s*\\(.*\\)|\\s+[a-z]{2,4})?$",
+    "^account id(?:\\s*\\(.*\\)|\\s+[a-z]{2,4})?$",
     "gl account"
   ]
 }
