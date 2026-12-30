@@ -280,29 +280,43 @@ RECOGNIZERS = [
 # Bank account: digit run only with context word nearby (no checksum
 # exists; bare runs are amounts/invoice numbers). One shared run
 # shape everywhere an account value is recognised (prose, Account
-# cells, egress lint): 8-17 digits, separators from the same SEP set
-# as the other identifiers (en-dash / NBSP / dot / U+2212 forms word
-# processors produce). A separator may repeat or carry surrounding
-# spaces ("98765 - 43210", "98765  43210" — the forms a human types
-# around a dash), but a dot never carries a following space, so
-# "account 12345678. 2024" still ends at the sentence dot instead of
-# swallowing the next sentence's year. The trailing guard rejects a
-# match that stops mid-run (separator + digit still ahead), except
-# when what follows is a whole date: "account 9876543210 2026-12-01"
-# masks the account and keeps the date, instead of the date pushing
-# the run past 17 digits and rejecting the match entirely.
+# cells, egress lint): at least 8 digits, separators from the same
+# SEP set as the other identifiers (en-dash / NBSP / dot / U+2212
+# forms word processors produce). A separator may repeat or carry
+# surrounding spaces ("98765 - 43210", "98765  43210" — the forms a
+# human types around a dash), but a dot never carries a following
+# space, so "account 12345678. 2024" still ends at the sentence dot
+# instead of swallowing the next sentence's year.
+# There is deliberately no upper digit bound: a following amount or
+# phone number ("account 987654321012 250000.00") is masked along
+# with the account (fail closed) rather than pushing the combined
+# run past a cap and rejecting the match entirely, which once let
+# the account itself reach the packet unmasked. The one thing a run
+# never swallows is a following whole date — "account 98765432 -
+# 2026-12-01", "account 987654321  2026-12-01", and "account
+# 98765432 12-01-2026" mask the account and keep the date, however
+# short the account: the separator is not consumed when a date
+# starts right after it. A run also never starts mid-number (the
+# (?<!\d) boundary: an Account cell once kept its leading digits)
+# and never starts with a whole date standing alone, though a
+# date-shaped prefix with more digits after it is an identifier,
+# not a date, and masks whole.
 ACCOUNT_SEP = (r"(?:[ \u00a0\u202f]*"
                r"(?:[-\u2010-\u2015\u2212][ \u00a0\u202f]*)+"
                r"|[ \u00a0\u202f]+|\.+)")
-ACCOUNT_RUN = r"\d(?:" + ACCOUNT_SEP + r"?\d){7,16}"
-ACCOUNT_END = (r"(?:(?!\d|[-. \u00a0\u202f\u2010-\u2015\u2212]\d)"
-               r"|(?=[ \u00a0\u202f]\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
-               r"(?!\d)))")
-ACCOUNT_RUN_RE = re.compile(ACCOUNT_RUN + ACCOUNT_END)
+_DATE_CORE = (r"(?:(?:19|20)\d{2}[-/.](?:0?[1-9]|1[0-2])[-/.]"
+              r"(?:0?[1-9]|[12]\d|3[01])"
+              r"|(?:0?[1-9]|[12]\d|3[01])[-/.]"
+              r"(?:0?[1-9]|[12]\d|3[01])[-/.](?:19|20)\d{2})")
+ACCOUNT_RUN = (r"(?<!\d)(?!" + _DATE_CORE +
+               r"(?!\d|[-. \u00a0\u202f\u2010-\u2015\u2212]\d))"
+               r"\d(?:(?:" + ACCOUNT_SEP + r"(?!" + _DATE_CORE +
+               r"(?!\d)))?\d){7,}")
+ACCOUNT_RUN_RE = re.compile(ACCOUNT_RUN)
 BANK_ACCOUNT_RE = re.compile(
     r"(?i)\b(?:account|acct|a/c)\s*(?:#|no\.?|number|num)?\s*"
     r"(?:is\b|=)?\s*[:#]?\s*"
-    r"(" + ACCOUNT_RUN + r")" + ACCOUNT_END)
+    r"(" + ACCOUNT_RUN + r")")
 
 DATE_SHAPE_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}$|^\d{1,2}/\d{1,2}/\d{2,4}$|^\d{1,2}-\d{1,2}-\d{4}$")
@@ -329,7 +343,7 @@ def redact_text(text, state, source):
     # would put a never-egress value in the vault.
     candidates = []  # (start, priority, end, class, replacement_fn)
     for m in BANK_ACCOUNT_RE.finditer(text):
-        if 8 <= len(_digits(m.group(1))) <= 17:
+        if len(_digits(m.group(1))) >= 8:
             candidates.append((m.start(1), 0, m.end(1),
                                "BANK_ACCOUNT",
                                lambda: "[BANK_ACCOUNT-REMOVED]"))
@@ -429,7 +443,7 @@ def exact_spans(text):
             if validator is None or validator(m):
                 spans.append((m.start(), m.end()))
     for m in BANK_ACCOUNT_RE.finditer(text):
-        if 8 <= len(_digits(m.group(1))) <= 17:
+        if len(_digits(m.group(1))) >= 8:
             spans.append((m.start(1), m.end(1)))
     for m in re.finditer(r"\b\d{9}\b", text):
         d = m.group()
@@ -570,7 +584,7 @@ def never_egress_cls(value):
     a placeholder — otherwise the raw identifier lands in vault.json
     and report.md, breaking the no-vault-entry guarantee."""
     m = BANK_ACCOUNT_RE.search(value)
-    if m and 8 <= len(_digits(m.group(1))) <= 17:
+    if m and len(_digits(m.group(1))) >= 8:
         return "BANK_ACCOUNT"
     for cls, rx, validator, action in RECOGNIZERS:
         if action != "mask":
@@ -608,8 +622,8 @@ def resolve_deny(value, state):
 
 
 def _account_shaped(value):
-    """Whole cell is an account-number-shaped digit run (8-17
-    digits, separators allowed). Names like Payroll/Operating
+    """Whole cell is an account-number-shaped digit run (8 or
+    more digits, separators allowed). Names like Payroll/Operating
     are not; amounts under an Account header are not kept on
     the header's say-so either."""
     v = value.strip()
@@ -658,17 +672,24 @@ def process_table(rows, state, source, use_presidio=False):
         # A purely numeric cell is data, not a label: a ledger
         # row like "Bank account fee,Debit,10" carries two policy
         # signals in its text cells but is not a header row. The
-        # exception is a first row with blank cells — a title row
-        # over a real header whose year column ("Payee,Bank
-        # Acct,2026") is numeric: there the numeric cell must not
-        # disable the guard and let the drop column through.
+        # one exception is a plausible year cell under a first row
+        # with blank cells — a title row over a real header whose
+        # year column ("Payee,Bank Acct,2026") is numeric: there
+        # the year must not disable the guard and let the drop
+        # column through. The exemption is year-shaped only: an
+        # ordinary amount stays data evidence even when the real
+        # header has a trailing blank column ("Description,Type,
+        # Value," over "Bank account fee,Debit,10," once stopped
+        # as a suspected title row).
         header_has_blank = any(
             not (h or "").strip() for h in header)
         label_like = all(
             len(_digits(c or "")) < 5
-            and (header_has_blank or not re.fullmatch(
-                r"[$€£]?\(?-?[\d,]+(?:\.\d+)?%?\)?",
-                (c or "").strip()))
+            and ((header_has_blank and re.fullmatch(
+                    r"(?:19|20)\d{2}", (c or "").strip()))
+                 or not re.fullmatch(
+                    r"[$€£]?\(?-?[\d,]+(?:\.\d+)?%?\)?",
+                    (c or "").strip()))
             for c in row)
         if (label_like and drops - head_drops and signals >= 2
                 and (any(not (h or "").strip() for h in header)
@@ -1125,7 +1146,7 @@ def egress_lint(packet, state):
                 m.group() not in state.allow:
             problems.append("unredacted compact PHONE still in packet")
     for m in BANK_ACCOUNT_RE.finditer(packet):
-        if 8 <= len(_digits(m.group(1))) <= 17:
+        if len(_digits(m.group(1))) >= 8:
             problems.append("never-egress BANK_ACCOUNT still in packet")
     # Markdown tables in the packet: an account-number-shaped
     # cell under an Account/Account Name header is a bank
@@ -2054,6 +2075,76 @@ def selftest():
         except ValueError as e:
             check("title row over year header stops",
                   "title row" in str(e))
+
+        # --- Re-review of 87fef12: one seeded check per finding ---
+        # An account followed by an amount or a phone number masks
+        # in prose (fail closed: the following number goes with
+        # it) instead of the combined run exceeding a digit cap
+        # and rejecting the match; lint reports the raw form.
+        (td / "acctamt.txt").write_text(
+            "Bank account 987654321012 250000.00\n"
+            "Bank account 987654321013 415-555-0132\n",
+            encoding="utf-8")
+        (td / "acctamt.csv").write_text(
+            "Account,Amount\n987654321014 250000.00,10\n",
+            encoding="utf-8")
+        (td / "acctamtph.csv").write_text(
+            "Employee,Amount\n"
+            "Bank account 987654321015 250000.00,10\n",
+            encoding="utf-8")
+        st, probs = run([td / "acctamt.txt", td / "acctamt.csv",
+                         td / "acctamtph.csv"],
+                        td / "outacctamt", td / "deny-list.txt",
+                        td / "empty2.txt", None)
+        pkt = (td / "outacctamt" / "packet.md").read_text(
+            encoding="utf-8")
+        vlt = (td / "outacctamt" / "vault.json").read_text(
+            encoding="utf-8")
+        rep = (td / "outacctamt" / "report.md").read_text(
+            encoding="utf-8")
+        probe = State([], set(), DEFAULT_POLICY)
+        check("account followed by amount/phone masked everywhere",
+              all(v not in pkt and v not in vlt and v not in rep
+                  for v in ("987654321012", "987654321013",
+                            "987654321014", "987654321015"))
+              and probs == []
+              and bool(egress_lint(
+                  "Bank account 987654321012 250000.00\n", probe))
+              and bool(egress_lint(
+                  "| Account | Amount |\n|---|---|\n"
+                  "| 987654321012 250000.00 | 10 |\n", probe)))
+
+        # A following date stays outside the match however short
+        # the account: eight digits with a spaced dash, nine
+        # digits with two spaces, and a month-first date.
+        (td / "acctdate2.txt").write_text(
+            "Bank account 98765432 - 2026-12-01\n"
+            "Bank account 987654321  2026-12-01\n"
+            "Bank account 98765433 12-01-2026\n",
+            encoding="utf-8")
+        st, probs = run([td / "acctdate2.txt"], td / "outacctdate2",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outacctdate2" / "packet.md").read_text(
+            encoding="utf-8")
+        check("short account followed by date masked, date kept",
+              all(v not in pkt for v in ("98765432", "987654321",
+                                         "98765433"))
+              and pkt.count("2026-12-01") == 2
+              and "12-01-2026" in pkt and probs == [])
+
+        # A trailing blank header does not make an ordinary amount
+        # a label: the ledger row is data, not a suspected header
+        # (the year-header title-row case above still stops).
+        (td / "blankhdr.csv").write_text(
+            "Description,Type,Value,\n"
+            "Bank account fee,Debit,10,\n", encoding="utf-8")
+        st, probs = run([td / "blankhdr.csv"], td / "outblankhdr",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outblankhdr" / "packet.md").read_text(
+            encoding="utf-8")
+        check("trailing blank header keeps amount row as data",
+              "Bank account fee" in pkt and "10" in pkt
+              and probs == [])
 
         # Retained Account text goes through the Presidio pass.
         (td / "acctpres.csv").write_text(
