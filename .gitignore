@@ -8,3 +8,9 @@ packet.md
 deny-list.local.txt
 __pycache__/
 *.pyc
+
+# >>> repo-tooling (managed block — repo-kit refreshes between the markers)
+_site/
+.repo-tooling/
+.DS_Store
+# <<< repo-tooling

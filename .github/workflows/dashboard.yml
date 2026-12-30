@@ -1,0 +1,29 @@
+name: Dashboard
+
+# Thin caller — all logic lives in the tooling repo's reusable workflow.
+# Bump the pinned tooling version deliberately, like any dependency pin.
+
+on:
+  push:
+    branches: [main]
+    # No paths: filter, deliberately (v0.5 preface, item M):
+    # the dashboard renders the repo's commit log itself —
+    # the activity feed and the step-citation state both
+    # come from commit subjects — so EVERY push to main
+    # changes its inputs. The old filter (adr/**, PLAN.md,
+    # project.public.yaml, this file) silently froze the
+    # feed whenever a push touched none of those files.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  dashboard:
+    uses: ultimaventures/pareto-repo-kit/.github/workflows/dashboard.yml@v0.6.3

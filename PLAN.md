@@ -1,0 +1,26 @@
+# Plan — next steps and open decisions
+
+This file is the project's public plan. The status dashboard is generated
+from it (plus the commit log and `adr/`), so keep it current **in the same
+commit as the work itself**:
+
+- A step is `- [ ] ns-N · text` while open, `- [x] ns-N · text` when done.
+- A blocked step carries an indented `blocked-by: ns-X` (or `dec-N`) line.
+- Citing a step ID in a commit subject — `feat: mount smoke test (ns-4)` —
+  makes the dashboard count the step as done, no separate update needed.
+- New steps get the next free `ns-N` ID. IDs are never reused.
+
+## Next steps
+
+- [x] ns-1 · v0 deterministic floor: recognizers, near-miss flags, deny-list, egress lint, seeded selftest
+- [ ] ns-2 · Human-recipient profile: mask-all-but-last-four output
+- [ ] ns-3 · NER flag-only second detector (GLiNER) into entity review
+- [ ] ns-4 · Editable entity-list review with persisted corrections
+- [ ] ns-5 · Scanned-PDF path: OCR extract-only-recognized-text with digit sweep
+
+## Open decisions
+
+Tracked here until decided; a decision lands as an ADR in `adr/` and is
+removed from this list in the same commit.
+
+- [ ] dec-1 · Destination tier defaults for subscription (non-ZDR) endpoints
