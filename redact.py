@@ -79,11 +79,15 @@ class State:
 DEFAULT_POLICY = {
     "drop_column_patterns": [
         r"\bssns?\b", r"social security", r"soc(ial)?\.? sec",
-        r"\bitins?\b", r"\beins?\b", r"\btins?\b", r"taxpayer ?id",
-        r"federal ?id",
-        r"\btax ?ids?\b", r"routing", r"bank accounts?",
+        r"\bitins?\b", r"\bfeins?\b", r"\beins?\b", r"\btins?\b",
+        r"taxpayer ?id", r"federal ?id",
+        r"employer ?(ids?|identifi(cation|er)s?)\b",
+        r"\bss ?#",
+        r"\btax ?(ids?|identifi(cation|er)s?)\b",
+        r"routing", r"bank accounts?",
         r"\bbank accts?\b",
-        r"account\s*(#|no\.?|number|num)", r"\bacct\s*(#|no\.?|number)",
+        r"account\s*(#|no\.?|number|num)",
+        r"\bacct\.?\s*(#|no\.?|number|num)",
         r"card\s*(#|no\.?|number)", r"credit cards?",
     ],
     "placeholder_columns": {
@@ -99,7 +103,7 @@ DEFAULT_POLICY = {
     },
     "keep_column_patterns": [
         r"^account$", r"account name", r"^acct$",
-        r"checking account", r"account id", r"gl account",
+        r"^checking account$", r"^account id$", r"gl account",
         r"\bamount\b", r"\bdate\b",
         r"\bbalance\b", r"\bdebit\b", r"\bcredit\b", r"\bmemo\b",
         r"\bdescription\b", r"\bcategory\b", r"\bclass\b",
@@ -111,8 +115,8 @@ DEFAULT_POLICY = {
     # Account", "Account ID", and "GL Account" hold the same
     # mix of names, codes, and full account numbers.
     "account_value_headers": [r"^account$", r"account name",
-                              r"^acct$", r"checking account",
-                              r"account id", r"gl account"],
+                              r"^acct$", r"^checking account$",
+                              r"^account id$", r"gl account"],
 }
 
 
@@ -281,14 +285,27 @@ SEP = (r"[-._/ \t\u00a0\u2007\u2009\u200a\u202f"
 # identifiers typed with spaces around (or repeated) dashes;
 # a single-character SEP let all of them through clean, and
 # near-miss/lint shared the blind spot. A line wrap counts only
-# when a dash carries it ("123-45-\n6789"): a bare newline
-# between digit groups joins unrelated records, so it is not a
-# separator on its own. The run is built from non-dash runs
-# around single dashes with possessive quantifiers, so it has
-# exactly one parse: the earlier SEP*/SEP+ overlap backtracked
-# quadratically on long hyphen runs ("123" + "-"*3200).
-SEPR = (rf"(?:(?:{_NDASH}*+{_DASH})++{_NDASH}*+"
-        rf"(?:\r?\n|\r)[ \t]*+|{SEP}++)")
+# when a dash carries it, on either side of the break:
+# "123-45-\n6789" (dash before) and "123\n-45-6789" /
+# "123-45\n-6789" (break before the dash, optional horizontal
+# space between break and dash) are the same wrapped
+# identifier. A bare newline between digit groups joins
+# unrelated records, so it is not a separator on its own.
+# No possessive quantifiers anywhere in this file: they need
+# Python 3.11+, and the quickstart advertises plain Python 3.
+# Instead each run is maximal -- a run followed by a negative
+# lookahead for its own class can only match at full length,
+# so backtracking never re-enters the rest of the pattern at a
+# shorter length -- and dash/non-dash classes are disjoint, so
+# the wrap branches have one parse each. The earlier
+# SEP*/SEP+ overlap backtracked quadratically on long hyphen
+# runs ("123" + "-"*3200); these branches scan a separator run
+# a constant number of times.
+SEPR = (rf"(?:{SEP}*(?!{SEP})(?:\r\n|\r|\n)[ \t]*(?![ \t])"
+        rf"{_DASH}{SEP}*(?!{SEP})"
+        rf"|(?:{_NDASH}*(?!{_NDASH}){_DASH})+"
+        rf"{_NDASH}*(?!{_NDASH})(?:\r\n|\r|\n)[ \t]*(?![ \t])"
+        rf"|{SEP}+(?!{SEP}))")
 # Identifier boundaries that accept underscore delimiters:
 # \b fails next to "_" (a word character), so a filename like
 # employee_123-45-6789.txt kept its SSN in the packet's source
@@ -355,12 +372,16 @@ RECOGNIZERS = [
 # and never starts with a whole date standing alone, though a
 # date-shaped prefix with more digits after it is an identifier,
 # not a date, and masks whole.
-# Possessive quantifiers throughout: separator characters are
-# never digits, so a run never needs to give characters back,
-# and a long hyphen run cannot backtrack quadratically.
-ACCOUNT_SEP = (r"(?:[ \t\u00a0\u202f]*+"
-               r"(?:[-\u2010-\u2015\u2212][ \t\u00a0\u202f]*+)++"
-               r"|[ \t\u00a0\u202f]++|\.++|_++)")
+# Maximal runs (run + negative lookahead for its own class,
+# the pre-3.11 stand-in for possessive quantifiers):
+# separator characters are never digits, so a run never needs
+# to give characters back, and a long hyphen run cannot
+# backtrack quadratically.
+ACCOUNT_SEP = (r"(?:[ \t\u00a0\u202f]*(?![ \t\u00a0\u202f])"
+               r"(?:[-\u2010-\u2015\u2212]"
+               r"[ \t\u00a0\u202f]*(?![ \t\u00a0\u202f]))+"
+               r"|[ \t\u00a0\u202f]+(?![ \t\u00a0\u202f])"
+               r"|\.+(?!\.)|_+(?!_))")
 # Plausible years only (1800-2199): a following 1899-12-01 or
 # 2100-12-01 is still a whole date to keep, not account digits
 # to swallow, but "1234-12-11" and "12-11-3456" are grouped
@@ -397,25 +418,47 @@ ACCOUNT_RUN_RE = re.compile(ACCOUNT_RUN)
 # LB accepts the "_" before the label and [\s_]* the one after it.
 # Plural and punctuated labels ("Accounts:", "Acct. ...") and a
 # dash connector ("Account Number - ...", "account-9876...")
-# are the same label typed other ways; gaps are possessive so
-# long punctuation runs cannot backtrack.
+# are the same label typed other ways; gaps are maximal runs
+# (negative lookahead for the gap class) so long punctuation
+# runs cannot backtrack into partitions among the gaps.
 BANK_ACCOUNT_RE = re.compile(
-    r"(?i)" + LB + r"(?:bank[\s_-]*+)?(?:accounts?|accts?|a/c)\.?"
-    r"[\s_]*+(?:#|no\.?|number|num|name)?[\s_]*+"
-    r"(?:is(?![0-9A-Za-z])|=|:|#|-++)?[\s_]*+[:#]?[\s_]*+"
+    r"(?i)" + LB + r"(?:bank[\s_-]*(?![\s_-]))?"
+    r"(?:accounts?|accts?|a/c)\.?"
+    r"[\s_]*(?![\s_])(?:#|no\.?|number|num|name)?"
+    r"[\s_]*(?![\s_])"
+    r"(?:is(?![0-9A-Za-z])|=|:|#|-+(?!-))?"
+    r"[\s_]*(?![\s_])[:#]?[\s_]*(?![\s_])"
     r"(" + ACCOUNT_RUN + r")")
 # Account-labelled numeric candidate the grammar above cannot
 # parse ("Account: 1234567", "Account: 987,654,3210",
 # "account 98765/43210"): flag-and-block in near-miss instead
 # of passing clean. Unlabelled bare numbers are untouched.
 ACCOUNT_LABEL_CANDIDATE_RE = re.compile(
-    r"(?i)" + LB + r"(?:bank[\s_-]*+)?(?:accounts?|accts?|a/c)\.?"
-    r"[\s_]*+(?:#|no\.?|number|num|name)?[\s_:.#=/-]{0,4}+"
+    r"(?i)" + LB + r"(?:bank[\s_-]*(?![\s_-]))?"
+    r"(?:accounts?|accts?|a/c)\.?"
+    r"[\s_]*(?![\s_])(?:#|no\.?|number|num|name)?"
+    r"[\s_:.#=/-]{0,4}(?![\s_:.#=/-])"
     r"(\d+(?:[.,/_ -]\d+)*)")
 
 DATE_SHAPE_RE = re.compile(
     r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$"
     r"|^\d{1,2}/\d{1,2}/\d{2,4}$|^\d{1,2}-\d{1,2}-\d{4}$")
+
+# Grouped digit candidate joined by "/" or "," ("98765/43210",
+# "987,654,3210"): the account grammar's separators exclude
+# both, so under an account-value header such a cell is an
+# account number the grammar cannot parse -- flag-and-block
+# (process_table) and block again in the Markdown lint, rather
+# than shipping raw. Whole dates and short ledger codes
+# (under 7 digits) are exempt; names never match.
+GROUPED_ACCOUNT_RE = re.compile(r"(?<!\d)\d+(?:[/,]\d+)+(?!\d)")
+
+
+def _grouped_account_matches(text):
+    return [m for m in GROUPED_ACCOUNT_RE.finditer(text)
+            if len(_digits(m.group())) >= 7
+            and not DATE_SHAPE_RE.match(m.group())]
+
 
 # Name boundaries for deny-list / vault matching, shared by
 # substitution and egress lint so the two cannot drift apart:
@@ -493,17 +536,19 @@ _ID_LABELS = {
             r"|tax[\s_-]?(?:id|identification)"
             r"|taxpayer[\s_-]?(?:id|identification)"
             r"|federal[\s_-]?(?:tax[\s_-]?)?id)"),
-    "ein": r"(?:eins?|employer[\s_-]?(?:id|identification))",
+    "ein": (r"(?:feins?|eins?"
+            r"|employer[\s_-]?(?:id|identification))"),
     "card": (r"(?:credit[\s_-]?card|cards?|visa|mastercard|amex"
              r"|american[\s_-]?express)"),
     "routing": r"(?:routing|aba)",
     "phone": r"(?:phone|telephone|tel|mobile|call)",
 }
-# Possessive gap: label punctuation never overlaps the suffix,
-# connector, or value that follows, and a long hyphen run after
-# a label cannot backtrack. The connector covers prose forms
+# Maximal gap (negative lookahead for the gap class): label
+# punctuation never overlaps the suffix, connector, or value
+# that follows, and a long hyphen run after a label cannot
+# backtrack. The connector covers prose forms
 # ("EIN number is 123456789", "SSN is 123-45-6789").
-_LABEL_GAP = r"[\s_:#-]*+"
+_LABEL_GAP = r"[\s_:#-]*(?![\s_:#-])"
 _LABEL_SUFFIX = r"(?:number|num|no\.?)?"
 _LABEL_CONNECTOR = r"(?:is(?![0-9A-Za-z])|=)?"
 
@@ -741,8 +786,8 @@ def redact_text(text, state, source):
                 if _overlaps_protected(m.start(), m.end(), protected):
                     return m.group()
                 state.bump(kind)
-                ph = state.placeholder(kind, m.group().rstrip("'s")
-                                       if m.group().endswith("'s")
+                ph = state.placeholder(kind, m.group()[:-2]
+                                       if m.group("poss")
                                        else m.group(), canonical)
                 return ph + ("'s" if m.group("poss") else "")
             text = rx.sub(deny_sub, text)
@@ -896,14 +941,49 @@ def collect_near_misses(text, state, source):
     # Account-labelled numeric candidates the account grammar
     # cannot parse ("Account: 1234567" length-off,
     # "Account: 987,654,3210" comma-grouped, slash-grouped)
-    # flag-and-block; add() skips candidates the grammar did
-    # mask (exact-span overlap) and whole dates, and short
-    # ledger codes ("account 10100") stay under the threshold.
+    # flag-and-block; short ledger codes ("account 10100")
+    # stay under the threshold. A candidate the grammar masked
+    # only in part ("account 12345678/90123" masks the first
+    # run, leaving "/90123") flags its uncovered remainder --
+    # skipping on any exact-span overlap once let the trailing
+    # fragment ship in a sendable packet. A remainder that is
+    # a whole date ("account 98765432 12/01/2026") is exempt
+    # via add()'s date check; a fully covered candidate
+    # ("account 987654321012 250000.00") stays unflagged.
     for m in ACCOUNT_LABEL_CANDIDATE_RE.finditer(text):
         digits = len(_digits(m.group(1)))
-        if digits >= 7:
-            add("N3" if digits == 7 else "N2", "BANK_ACCOUNT",
-                span=m.group(1), start=m.start(1), end=m.end(1))
+        if digits < 7 or m.group(1) in state.allow:
+            continue
+        tier = "N3" if digits == 7 else "N2"
+        start, end = m.start(1), m.end(1)
+        segments, pos = [], start
+        for ts, te in sorted(taken):
+            if te <= pos:
+                continue
+            if ts >= end:
+                break
+            if ts > pos:
+                segments.append((pos, min(ts, end)))
+            pos = max(pos, te)
+            if pos >= end:
+                break
+        if pos < end:
+            segments.append((pos, end))
+        if segments == [(start, end)]:
+            add(tier, "BANK_ACCOUNT", span=m.group(1),
+                start=start, end=end)
+            continue
+        for seg_start, seg_end in segments:
+            while seg_start < seg_end and \
+                    text[seg_start] in ".,/_ -":
+                seg_start += 1
+            while seg_end > seg_start and \
+                    text[seg_end - 1] in ".,/_ -":
+                seg_end -= 1
+            if seg_start < seg_end:
+                add(tier, "BANK_ACCOUNT",
+                    span=text[seg_start:seg_end],
+                    start=seg_start, end=seg_end)
 
     # Label-attached invalid shapes ("SSN666-45-6789",
     # "card4111111111111112") flag at the same tiers as their
@@ -1224,15 +1304,52 @@ def process_table(rows, state, source, use_presidio=False):
                     for p in state.policy.get(
                         "account_value_headers",
                         [r"^account$", r"account name", r"^acct$",
-                         r"checking account", r"account id",
+                         r"^checking account$", r"^account id$",
                          r"gl account"])):
                 # "Account" is kept for names (Payroll); an
                 # account-number-shaped run anywhere in the cell
                 # ("Checking 987654321012") masks anyway, keeping
                 # the name text. Short ledger codes (10100) stay.
-                masked, n = ACCOUNT_RUN_RE.subn(
-                    lambda m: state.mask("BANK_ACCOUNT"), value)
-                if n:
+                # A grouped candidate the grammar cannot parse
+                # ("98765/43210", "987,654,3210") masks whole --
+                # never partially, leaving a "12/" fragment --
+                # and flag-and-blocks as a near-miss, so the
+                # packet cannot ship until a human resolves it
+                # (allow-listing the exact span dismisses both
+                # the flag and the mask on re-run).
+                grouped_all = _grouped_account_matches(value)
+                grouped = [m for m in grouped_all
+                           if m.group() not in state.allow]
+                # Account runs overlapping a grouped candidate
+                # never mask separately: the candidate masks
+                # whole (or, allow-listed, stays whole), so no
+                # fragment survives either way.
+                runs = [m for m in ACCOUNT_RUN_RE.finditer(value)
+                        if not any(m.start() < g.end()
+                                   and g.start() < m.end()
+                                   for g in grouped_all)]
+                masked, pos = [], 0
+                for m in sorted(grouped + runs,
+                                key=lambda m: m.start()):
+                    if m.start() < pos:
+                        continue
+                    masked.append(value[pos:m.start()])
+                    masked.append(state.mask("BANK_ACCOUNT"))
+                    pos = m.end()
+                masked.append(value[pos:])
+                masked = "".join(masked)
+                for m in grouped:
+                    digits = len(_digits(m.group()))
+                    if not any(nm["span"] == m.group()
+                               and nm["source"] == source
+                               for nm in state.near_misses):
+                        state.near_misses.append({
+                            "tier": "N3" if digits == 7 else "N2",
+                            "kind": "BANK_ACCOUNT",
+                            "span": m.group(), "source": source,
+                            "context": _snippet(value, m.start(),
+                                                m.end())})
+                if grouped or runs:
                     collect_near_misses(masked, state, source)
                     state.bump("BANK_ACCOUNT")
                     state.never_egress_found = True
@@ -1304,7 +1421,30 @@ _XLSX_DATE_FMT_IDS = (set(range(14, 23)) | set(range(27, 37))
                       | {45, 46, 47, 50, 57})
 
 
+def _xlsx_format_is_elapsed(fmt_id, custom):
+    """Elapsed-time format ([h]:mm:ss and friends; built-in
+    id 46): a duration, not a calendar date. Value 1.5 is
+    36 hours, and converting it as a date serial once turned
+    it into 1900-01-01 12:00:00, discarding the whole day."""
+    if fmt_id == 46:
+        return True
+    code = custom.get(fmt_id)
+    return bool(code and re.search(r"\[[hms]+\]", code, re.I))
+
+
+def _xlsx_elapsed_to_hms(serial):
+    """Elapsed-time serial (in days) -> "H:MM:SS" with total
+    hours, or None for a negative serial (raw number kept)."""
+    if serial < 0:
+        return None
+    seconds = round(serial * 86400)
+    return (f"{seconds // 3600}:"
+            f"{seconds % 3600 // 60:02d}:{seconds % 60:02d}")
+
+
 def _xlsx_format_is_date(fmt_id, custom):
+    if _xlsx_format_is_elapsed(fmt_id, custom):
+        return False
     if fmt_id in _XLSX_DATE_FMT_IDS:
         return True
     code = custom.get(fmt_id)
@@ -1313,10 +1453,7 @@ def _xlsx_format_is_date(fmt_id, custom):
     # Strip quoted literals, backslash escapes, and bracketed
     # sections (colors, locales, currency) — what remains of a
     # date/time code is y/m/d/h/s tokens; a numeric code
-    # ("#,##0", "0.00E+00", "[Red](#,##0)") has none. Elapsed
-    # [h]/[m]/[s] counts as time.
-    if re.search(r"\[[hms]\]", code, re.I):
-        return True
+    # ("#,##0", "0.00E+00", "[Red](#,##0)") has none.
     code = re.sub(r'"[^"]*"|\\.|\[[^\]]*\]', "", code)
     return bool(re.search(r"[ydhsm]", code, re.I))
 
@@ -1376,8 +1513,10 @@ def read_xlsx(path):
         workbook_pr = workbook.find("m:workbookPr", ns)
         date1904 = workbook_pr is not None and \
             workbook_pr.get("date1904") in ("1", "true")
-        # Style indexes whose number format is a date/time.
+        # Style indexes whose number format is a date/time,
+        # and those whose format is elapsed time (duration).
         date_styles = set()
+        elapsed_styles = set()
         if "xl/styles.xml" in names:
             styles = ET.fromstring(zf.read("xl/styles.xml"))
             custom = {}
@@ -1390,8 +1529,10 @@ def read_xlsx(path):
             if cell_xfs is not None:
                 for i, xf in enumerate(
                         cell_xfs.findall("m:xf", ns)):
-                    if _xlsx_format_is_date(
-                            int(xf.get("numFmtId", "0")), custom):
+                    fmt_id = int(xf.get("numFmtId", "0"))
+                    if _xlsx_format_is_elapsed(fmt_id, custom):
+                        elapsed_styles.add(i)
+                    elif _xlsx_format_is_date(fmt_id, custom):
                         date_styles.add(i)
         rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
         rel_map = {rel.get("Id"): rel.get("Target") for rel in rels}
@@ -1462,14 +1603,21 @@ def read_xlsx(path):
                         value = v.text or ""
                         if t in (None, "n") and value and \
                                 c.get("s", "").isdigit() and \
-                                int(c.get("s")) in date_styles:
+                                int(c.get("s")) in \
+                                date_styles | elapsed_styles:
                             try:
-                                iso = _xlsx_serial_to_iso(
-                                    float(value), date1904)
+                                serial = float(value)
                             except ValueError:
-                                iso = None
-                            if iso is not None:
-                                value = iso
+                                serial = None
+                            if serial is not None:
+                                converted = (
+                                    _xlsx_elapsed_to_hms(serial)
+                                    if int(c.get("s"))
+                                    in elapsed_styles else
+                                    _xlsx_serial_to_iso(
+                                        serial, date1904))
+                                if converted is not None:
+                                    value = converted
                     else:
                         value = ""
                     cells[col] = value
@@ -1743,7 +1891,7 @@ def egress_lint(packet, state):
     account_headers = state.policy.get(
         "account_value_headers",
         [r"^account$", r"account name", r"^acct$",
-         r"checking account", r"account id", r"gl account"])
+         r"^checking account$", r"^account id$", r"gl account"])
 
     def md_cells(line):
         # Split on unescaped pipes only: a cell containing \|
@@ -1771,11 +1919,40 @@ def egress_lint(packet, state):
             if not row_line.startswith("|"):
                 break
             cells = md_cells(row_line)
-            if any(j < len(cells)
-                   and ACCOUNT_RUN_RE.search(cells[j])
+            # An account run inside an allow-listed grouped
+            # candidate ("12/34567890" dismissed whole) is
+            # part of the dismissed span, not a leak.
+            def _run_leak(cell):
+                allowed = [m for m in
+                           _grouped_account_matches(cell)
+                           if m.group() in state.allow]
+                return any(not any(m.start() < g.end()
+                                   and g.start() < m.end()
+                                   for g in allowed)
+                           for m in
+                           ACCOUNT_RUN_RE.finditer(cell))
+
+            if any(j < len(cells) and _run_leak(cells[j])
                    for j in cols):
                 problems.append(
                     "never-egress BANK_ACCOUNT still in packet "
+                    "(Account column)")
+                break
+            # Grouped candidates the grammar cannot parse
+            # ("98765/43210") and partial-mask fragments
+            # ("12/[BANK_ACCOUNT-REMOVED]") block too;
+            # process_table masks and flags these, this is
+            # the re-scan for any other path into the packet.
+            if any(j < len(cells) and (
+                    any(m.group() not in state.allow
+                        for m in
+                        _grouped_account_matches(cells[j]))
+                    or re.search(
+                        r"\d+\s*[/,]\s*\[BANK_ACCOUNT-REMOVED\]",
+                        cells[j]))
+                   for j in cols):
+                problems.append(
+                    "unresolved grouped BANK_ACCOUNT in packet "
                     "(Account column)")
                 break
     # Deny/vault re-scan uses the substitution rule exactly
@@ -3425,6 +3602,257 @@ def selftest():
                   "info@münchen.example", "jane@example.com",
                   "renée", "münchen"))
               and "EMAIL_4" in pkt and probs == [])
+
+        # --- CodeRabbit review of 19d4e76: one check each ---
+        # 1. Tax Identification Number / Tax Identifier headers
+        # drop under both policies; compact TAXID still drops.
+        (td / "taxident.csv").write_text(
+            "Tax Identification Number,Tax Identifier,TAXID,"
+            "Amount\n123456789,234567891,345678912,10\n",
+            encoding="utf-8")
+        taxident_ok = True
+        for label, policy in (("default", None),
+                              ("schema",
+                               BASE / "schema-policy.json")):
+            st, probs = run([td / "taxident.csv"],
+                            td / f"outtaxident{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            pkt = (td / f"outtaxident{label}"
+                   / "packet.md").read_text(encoding="utf-8")
+            taxident_ok = taxident_ok and probs == [] and all(
+                v not in pkt for v in ("123456789", "234567891",
+                                       "345678912"))
+        check("tax identification/identifier headers dropped "
+              "(both policies)", taxident_ok)
+
+        # 2. Anchored keep aliases: holder/owner name columns
+        # placeholder as ENTITY instead of leaking as keep;
+        # the exact Checking Account / Account ID headers
+        # still mask numeric account values.
+        (td / "holder.csv").write_text(
+            "Checking Account Holder Name,Account ID Owner "
+            "Name,Checking Account,Account ID\n"
+            "Alice Exampleton,Bob Sampleton,9876543210,"
+            "9876543211\n",
+            encoding="utf-8")
+        holder_ok = True
+        for label, policy in (("default", None),
+                              ("schema",
+                               BASE / "schema-policy.json")):
+            st, probs = run([td / "holder.csv"],
+                            td / f"outholder{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            pkt = (td / f"outholder{label}"
+                   / "packet.md").read_text(encoding="utf-8")
+            holder_ok = holder_ok and probs == [] and all(
+                v not in pkt for v in ("Alice Exampleton",
+                                       "Bob Sampleton",
+                                       "9876543210",
+                                       "9876543211")) \
+                and "ENTITY_1" in pkt and "ENTITY_2" in pkt \
+                and pkt.count("[BANK_ACCOUNT-REMOVED]") == 2
+        check("holder/owner name columns placeholdered, exact "
+              "account aliases mask values (both policies)",
+              holder_ok)
+
+        # 3. No possessive quantifiers or atomic groups (both
+        # need Python 3.11+; the quickstart is plain Python 3),
+        # and long separator/label runs stay linear-time.
+        source_text = (BASE / "redact.py").read_text(
+            encoding="utf-8")
+        probe = State([], set(), DEFAULT_POLICY)
+        t0 = time.time()
+        for long_text in ("123" + " -" * 3200 + "45-6789",
+                          "account" + " " * 6400 + "x",
+                          "SSN" + "-" * 6400 + "x"):
+            collect_near_misses(long_text, probe, "t")
+            redact_text(long_text, probe, "t")
+        check("no possessive/atomic regex (Python 3.9-safe), "
+              "long runs linear-time",
+              ("*" + "+") not in source_text
+              and ("+" + "+") not in source_text
+              and ("(?" + ">") not in source_text
+              and time.time() - t0 < 2.0)
+
+        # 4. Break-before-dash wraps mask (text and a PDF
+        # string split at the dash); a bare newline between
+        # digit groups is still not a separator.
+        (td / "wrap.txt").write_text(
+            "SSN 123\n-45-6789 and 123-45\n-6789 and "
+            "ITIN 912\n-70-1234. Bare 123\n45 6789 end.\n",
+            encoding="utf-8")
+        st, probs = run([td / "wrap.txt"], td / "outwrap",
+                        td / "deny-list.txt", td / "empty2.txt",
+                        None)
+        pkt = (td / "outwrap" / "packet.md").read_text(
+            encoding="utf-8")
+        (td / "wrap.pdf").write_bytes(
+            b"%PDF-1.4\n1 0 obj\n<< /Length 9 >>\nstream\n"
+            b"BT (Opening paragraph SSN 123) Tj "
+            b"(-45-6789 total revenue here) Tj ET\n"
+            b"endstream\nendobj\n%%EOF\n")
+        st2, probs2 = run([td / "wrap.pdf"], td / "outwrappdf",
+                          td / "deny-list.txt", td / "empty2.txt",
+                          None)
+        pkt2 = (td / "outwrappdf" / "packet.md").read_text(
+            encoding="utf-8")
+        check("break-before-dash SSN/ITIN masked (text + PDF), "
+              "bare newline not a separator",
+              pkt.count("[SSN-REMOVED]") == 2
+              and "[ITIN-REMOVED]" in pkt
+              and "123\n45 6789" in pkt and probs == []
+              and "[SSN-REMOVED]" in pkt2
+              and "-45-6789" not in pkt2 and probs2 == [])
+
+        # 5. XLSX elapsed-time formats keep their category:
+        # 1.5 at [h]:mm:ss (custom and built-in 46) is
+        # 36:00:00, not a 1900 calendar date.
+        elapsed_styles = (
+            f'<styleSheet xmlns="{ns_main}"><numFmts count="1">'
+            '<numFmt numFmtId="165" formatCode="[h]:mm:ss"/>'
+            '</numFmts><cellXfs count="3">'
+            '<xf numFmtId="0"/><xf numFmtId="165"/>'
+            '<xf numFmtId="46"/></cellXfs></styleSheet>')
+        write_raw_book(
+            "elapsed.xlsx",
+            '<row><c r="A1" t="inlineStr"><is><t>Hours</t></is>'
+            '</c><c r="B1" t="inlineStr"><is><t>Elapsed</t>'
+            '</is></c></row>'
+            '<row><c r="A2" s="1"><v>1.5</v></c>'
+            '<c r="B2" s="2"><v>1.5</v></c></row>',
+            elapsed_styles)
+        st, probs = run([td / "elapsed.xlsx"], td / "outelapsed",
+                        td / "deny-list.txt", td / "empty2.txt",
+                        None)
+        pkt = (td / "outelapsed" / "packet.md").read_text(
+            encoding="utf-8")
+        check("xlsx elapsed-time 1.5 stays 36:00:00 "
+              "(custom + built-in format)",
+              pkt.count("36:00:00") == 2
+              and "1900-01-01" not in pkt and probs == [])
+
+        # 6. FEIN / Employer ID / SS # / Acct Num headers drop
+        # under both policies and prose FEIN masks, while
+        # Account (Payroll) and Acct (short code) survive.
+        (td / "identheaders.csv").write_text(
+            "FEIN,Employer ID,SS #,Acct Num,Account,Acct,"
+            "Amount\n"
+            "12-3456789,23-4567891,123-45-6789,9876543210,"
+            "Payroll,10100,10\n", encoding="utf-8")
+        ident_ok = True
+        for label, policy in (("default", None),
+                              ("schema",
+                               BASE / "schema-policy.json")):
+            st, probs = run([td / "identheaders.csv"],
+                            td / f"outident{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            pkt = (td / f"outident{label}"
+                   / "packet.md").read_text(encoding="utf-8")
+            ident_ok = ident_ok and probs == [] and all(
+                v not in pkt for v in ("12-3456789",
+                                       "23-4567891",
+                                       "123-45-6789",
+                                       "9876543210")) \
+                and "Payroll" in pkt and "10100" in pkt
+        (td / "fein.txt").write_text(
+            "FEIN12-3456789 and FEIN 23-4567891\n",
+            encoding="utf-8")
+        st, probs = run([td / "fein.txt"], td / "outfein",
+                        td / "deny-list.txt", td / "empty2.txt",
+                        None)
+        pkt = (td / "outfein" / "packet.md").read_text(
+            encoding="utf-8")
+        check("FEIN/Employer ID/SS #/Acct Num dropped (both "
+              "policies), prose FEIN masked, Account/Acct kept",
+              ident_ok and "12-3456789" not in pkt
+              and "23-4567891" not in pkt
+              and pkt.count("[EIN-REMOVED]") == 2
+              and probs == [])
+
+        # 7. Partly masked account labels flag the uncovered
+        # remainder; a whole-date remainder and a fully
+        # covered candidate stay unblocked.
+        (td / "partial.txt").write_text(
+            "account 12345678/90123\naccount 12345678,901\n",
+            encoding="utf-8")
+        st, probs = run([td / "partial.txt"], td / "outpartial",
+                        td / "deny-list.txt", td / "empty2.txt",
+                        None)
+        (td / "partialok.txt").write_text(
+            "account 98765432 12/01/2026\n"
+            "account 987654321012 250000.00\n",
+            encoding="utf-8")
+        st2, probs2 = run([td / "partialok.txt"],
+                          td / "outpartialok",
+                          td / "deny-list.txt", td / "empty2.txt",
+                          None)
+        check("partly masked account remainder flags and "
+              "blocks; date/fully-covered stay clean",
+              bool(probs)
+              and {nm["span"] for nm in st.near_misses}
+              == {"90123", "901"}
+              and probs2 == [] and st2.near_misses == [])
+
+        # 8. Grouped account cells mask whole and block;
+        # names, short codes, and whole dates stay unflagged;
+        # the Markdown lint flags grouped cells on its own;
+        # allow-listing the spans dismisses flag and mask.
+        (td / "grouped.csv").write_text(
+            "Account,Amount\n98765/43210,10\n"
+            '"987,654,3210",20\n12/34567890,30\n'
+            "Payroll,40\n10100,50\n12/01/2026,60\n",
+            encoding="utf-8")
+        st, probs = run([td / "grouped.csv"], td / "outgrouped",
+                        td / "deny-list.txt", td / "empty2.txt",
+                        None)
+        pkt = (td / "outgrouped" / "packet.md").read_text(
+            encoding="utf-8")
+        probe = State([], set(), DEFAULT_POLICY)
+        (td / "grouped-allow.txt").write_text(
+            "98765/43210\n987,654,3210\n12/34567890\n",
+            encoding="utf-8")
+        st2, probs2 = run([td / "grouped.csv"],
+                          td / "outgroupedallow",
+                          td / "deny-list.txt",
+                          td / "grouped-allow.txt", None)
+        pkt2 = (td / "outgroupedallow" / "packet.md").read_text(
+            encoding="utf-8")
+        check("grouped account cells mask whole and block, "
+              "lint flags them, benign cells unflagged",
+              bool(probs)
+              and {nm["span"] for nm in st.near_misses}
+              == {"98765/43210", "987,654,3210", "12/34567890"}
+              and all(v not in pkt for v in ("98765/43210",
+                                             "987,654,3210",
+                                             "12/34567890",
+                                             "12/["))
+              and "Payroll" in pkt and "10100" in pkt
+              and "12/01/2026" in pkt
+              and bool(egress_lint(
+                  "| Account |\n|---|\n| 98765/43210 |\n",
+                  probe))
+              and egress_lint(
+                  "| Account |\n|---|\n| 12/01/2026 |\n"
+                  "| 101/00 |\n| Payroll |\n", probe) == []
+              and probs2 == [] and "98765/43210" in pkt2
+              and "12/34567890" in pkt2)
+
+        # 9. Possessive deny match reports the full name
+        # variant, not a truncated one.
+        (td / "deny-james.txt").write_text("PERSON: James\n",
+                                          encoding="utf-8")
+        (td / "notes.txt").write_text("James's book\n",
+                                     encoding="utf-8")
+        st, probs = run([td / "notes.txt"], td / "outjames",
+                        td / "deny-james.txt", td / "empty2.txt",
+                        None)
+        rep = (td / "outjames" / "report.md").read_text(
+            encoding="utf-8")
+        check("possessive deny match reports full variant",
+              "PERSON_1: 1x — James" in rep and probs == [])
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
