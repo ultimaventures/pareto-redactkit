@@ -249,30 +249,46 @@ def _digits(s):
 # processors substitute in. A dotted EIN-shaped decimal masks too:
 # over-redacting a decimal is the safe side of that ambiguity.
 SEP = r"[-. \u00a0\u202f\u2010-\u2015\u2212]"
+# A separator RUN at a group boundary: "123 - 45 - 6789",
+# "123--45--6789", and "4111 - 1111 - ..." are the same
+# identifiers typed with spaces around (or repeated) dashes;
+# a single-character SEP let all of them through clean, and
+# near-miss/lint shared the blind spot.
+SEPR = rf"(?:{SEP})+"
+# Identifier boundaries that accept underscore delimiters:
+# \b fails next to "_" (a word character), so a filename like
+# employee_123-45-6789.txt kept its SSN in the packet's source
+# label. LB/RB still reject partial matches inside a longer
+# alphanumeric run.
+LB = r"(?<![0-9A-Za-z])"
+RB = r"(?![0-9A-Za-z])"
 
 RECOGNIZERS = [
-    ("SSN", re.compile(rf"\b(\d{{3}}){SEP}(\d{{2}}){SEP}(\d{{4}})\b"),
+    ("SSN", re.compile(rf"{LB}(\d{{3}}){SEPR}(\d{{2}}){SEPR}"
+                       rf"(\d{{4}}){RB}"),
      lambda m: ssn_valid(*m.groups()), "mask"),
-    ("ITIN", re.compile(rf"\b(\d{{3}}){SEP}(\d{{2}}){SEP}(\d{{4}})\b"),
+    ("ITIN", re.compile(rf"{LB}(\d{{3}}){SEPR}(\d{{2}}){SEPR}"
+                        rf"(\d{{4}}){RB}"),
      lambda m: itin_valid(*m.groups()), "mask"),
-    ("EIN", re.compile(rf"\b\d{{2}}{SEP}\d{{7}}\b"), None, "mask"),
+    ("EIN", re.compile(rf"{LB}\d{{2}}{SEPR}\d{{7}}{RB}"),
+     None, "mask"),
     ("CREDIT_CARD",
-     re.compile(rf"\b(?:\d{{4}}{SEP}){{3}}\d{{4}}\b"
-                rf"|\b\d{{4}}{SEP}\d{{6}}{SEP}\d{{4,5}}\b"
-                r"|\b\d{13,19}\b"),
+     re.compile(rf"{LB}(?:\d{{4}}{SEPR}){{3}}\d{{4}}{RB}"
+                rf"|{LB}\d{{4}}{SEPR}\d{{6}}{SEPR}\d{{4,5}}{RB}"
+                rf"|{LB}\d{{13,19}}{RB}"),
      lambda m: 13 <= len(_digits(m.group())) <= 19
      and luhn_ok(_digits(m.group())), "mask"),
-    ("ABA_ROUTING", re.compile(r"\b\d{9}\b"),
+    ("ABA_ROUTING", re.compile(rf"{LB}\d{{9}}{RB}"),
      lambda m: aba_full_ok(m.group()), "mask"),
     ("EMAIL",
      re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
      None, "EMAIL"),
     ("PHONE",
-     re.compile(rf"(?:\+?1{SEP}?)?"
-                rf"(?:\(\d{{3}}\){SEP}?|\b\d{{3}}{SEP})"
-                rf"\d{{3}}{SEP}\d{{4}}\b"),
+     re.compile(rf"(?:\+?1{SEP}*)?"
+                rf"(?:\(\d{{3}}\){SEP}*|{LB}\d{{3}}{SEPR})"
+                rf"\d{{3}}{SEPR}\d{{4}}{RB}"),
      None, "PHONE"),
-    ("IP", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
+    ("IP", re.compile(rf"{LB}(?:\d{{1,3}}\.){{3}}\d{{1,3}}{RB}"),
      lambda m: all(int(o) <= 255 for o in m.group().split(".")),
      "IP"),
 ]
@@ -336,9 +352,12 @@ ACCOUNT_RUN = (r"(?<!\d)(?!" + _DATE_CORE + _DATE_END + r")"
                r"(?!(?<=[ \u00a0\u202f])" + _DATE_CORE +
                _DATE_END + r"))?\d){7,}")
 ACCOUNT_RUN_RE = re.compile(ACCOUNT_RUN)
+# Underscore-delimited labels count too ("bank_account_9876..."):
+# LB accepts the "_" before the label and [\s_]* the one after it.
 BANK_ACCOUNT_RE = re.compile(
-    r"(?i)\b(?:account|acct|a/c)\s*(?:#|no\.?|number|num)?\s*"
-    r"(?:is\b|=)?\s*[:#]?\s*"
+    r"(?i)" + LB + r"(?:account|acct|a/c)[\s_]*"
+    r"(?:#|no\.?|number|num)?[\s_]*"
+    r"(?:is(?![0-9A-Za-z])|=)?[\s_]*[:#]?[\s_]*"
     r"(" + ACCOUNT_RUN + r")")
 
 DATE_SHAPE_RE = re.compile(
@@ -370,7 +389,7 @@ def redact_text(text, state, source):
             candidates.append((m.start(1), 0, m.end(1),
                                "BANK_ACCOUNT",
                                lambda: "[BANK_ACCOUNT-REMOVED]"))
-    for m in re.finditer(r"\b\d{9}\b", text):
+    for m in re.finditer(LB + r"\d{9}" + RB, text):
         if not _context(text, m.start(), m.end(), "SSN"):
             continue
         d = m.group()
@@ -380,7 +399,7 @@ def redact_text(text, state, source):
         elif itin_valid(d[:3], d[3:5], d[5:]):
             candidates.append((m.start(), 1, m.end(), "ITIN",
                                lambda: "[ITIN-REMOVED]"))
-    for m in re.finditer(r"\b1?(\d{3})(\d{3})(\d{4})\b", text):
+    for m in re.finditer(LB + r"1?(\d{3})(\d{3})(\d{4})" + RB, text):
         if not _context(text, m.start(), m.end(), "PHONE"):
             continue
         if m.group(1)[0] in "01" or m.group(2)[0] in "01":
@@ -422,8 +441,8 @@ def redact_text(text, state, source):
         for variant in sorted(variants, key=len, reverse=True):
             if variant in state.allow:
                 continue
-            rx = re.compile(r"(?<!\w)" + re.escape(variant) +
-                            r"(?P<poss>'s)?(?!\w)", re.I)
+            rx = re.compile(r"(?<![0-9A-Za-z])" + re.escape(variant) +
+                            r"(?P<poss>'s)?(?![0-9A-Za-z])", re.I)
 
             def deny_sub(m, kind=kind, canonical=canonical):
                 state.bump(kind)
@@ -468,13 +487,13 @@ def exact_spans(text):
     for m in BANK_ACCOUNT_RE.finditer(text):
         if len(_digits(m.group(1))) >= 8:
             spans.append((m.start(1), m.end(1)))
-    for m in re.finditer(r"\b\d{9}\b", text):
+    for m in re.finditer(LB + r"\d{9}" + RB, text):
         d = m.group()
         if _context(text, m.start(), m.end(), "SSN") and (
                 ssn_valid(d[:3], d[3:5], d[5:])
                 or itin_valid(d[:3], d[3:5], d[5:])):
             spans.append((m.start(), m.end()))
-    for m in re.finditer(r"\b1?(\d{3})(\d{3})(\d{4})\b", text):
+    for m in re.finditer(LB + r"1?(\d{3})(\d{3})(\d{4})" + RB, text):
         if _context(text, m.start(), m.end(), "PHONE") and \
                 m.group(1)[0] not in "01" and \
                 m.group(2)[0] not in "01":
@@ -505,19 +524,19 @@ def collect_near_misses(text, state, source):
 
     # N1: separator-shaped, exactly one confusable/letter position.
     n1_patterns = [
-        ("SSN", re.compile(rf"\b[0-9A-Za-z]{{3}}{SEP}"
-                           rf"[0-9A-Za-z]{{2}}{SEP}"
-                           r"[0-9A-Za-z]{4}\b")),
-        ("PHONE", re.compile(rf"\b[0-9A-Za-z]{{3}}{SEP}"
-                             rf"[0-9A-Za-z]{{3}}{SEP}"
-                             r"[0-9A-Za-z]{4}\b")),
+        ("SSN", re.compile(rf"{LB}[0-9A-Za-z]{{3}}{SEPR}"
+                           rf"[0-9A-Za-z]{{2}}{SEPR}"
+                           rf"[0-9A-Za-z]{{4}}{RB}")),
+        ("PHONE", re.compile(rf"{LB}[0-9A-Za-z]{{3}}{SEPR}"
+                             rf"[0-9A-Za-z]{{3}}{SEPR}"
+                             rf"[0-9A-Za-z]{{4}}{RB}")),
         ("CREDIT_CARD", re.compile(
-            rf"\b[0-9A-Za-z]{{4}}{SEP}[0-9A-Za-z]{{4}}{SEP}"
-            rf"[0-9A-Za-z]{{4}}{SEP}[0-9A-Za-z]{{4}}\b"
-            rf"|\b[0-9A-Za-z]{{4}}{SEP}[0-9A-Za-z]{{6}}{SEP}"
-            r"[0-9A-Za-z]{4,5}\b")),
-        ("EIN", re.compile(rf"\b[0-9A-Za-z]{{2}}{SEP}"
-                           r"[0-9A-Za-z]{7}\b")),
+            rf"{LB}[0-9A-Za-z]{{4}}{SEPR}[0-9A-Za-z]{{4}}{SEPR}"
+            rf"[0-9A-Za-z]{{4}}{SEPR}[0-9A-Za-z]{{4}}{RB}"
+            rf"|{LB}[0-9A-Za-z]{{4}}{SEPR}[0-9A-Za-z]{{6}}{SEPR}"
+            rf"[0-9A-Za-z]{{4,5}}{RB}")),
+        ("EIN", re.compile(rf"{LB}[0-9A-Za-z]{{2}}{SEPR}"
+                           rf"[0-9A-Za-z]{{7}}{RB}")),
     ]
     for kind, rx in n1_patterns:
         for m in rx.finditer(text):
@@ -528,7 +547,7 @@ def collect_near_misses(text, state, source):
                 add("N1", kind, m)
     # N1 bare ABA: 8 digits + 1 confusable, mapped checksum valid
     # or routing context nearby.
-    for m in re.finditer(r"\b[0-9A-Za-z]{9}\b", text):
+    for m in re.finditer(LB + r"[0-9A-Za-z]{9}" + RB, text):
         span = m.group()
         letters = [c for c in span if c.isalpha()]
         if len(letters) == 1 and letters[0] in CONFUSABLE:
@@ -539,16 +558,16 @@ def collect_near_misses(text, state, source):
                 add("N1", "ABA_ROUTING", m)
 
     # N2: right shape, checksum/range fails (separators or context).
-    for m in re.finditer(rf"\b(\d{{3}}){SEP}(\d{{2}}){SEP}"
-                         r"(\d{4})\b", text):
+    for m in re.finditer(rf"{LB}(\d{{3}}){SEPR}(\d{{2}}){SEPR}"
+                         rf"(\d{{4}}){RB}", text):
         if not ssn_valid(*m.groups()) and not itin_valid(*m.groups()):
             add("N2", "SSN", m)  # separator-shaped: unconditional
-    for m in re.finditer(rf"\b(?:\d{{4}}{SEP}){{3}}\d{{4}}\b"
-                         rf"|\b\d{{4}}{SEP}\d{{6}}{SEP}\d{{4,5}}\b",
+    for m in re.finditer(rf"{LB}(?:\d{{4}}{SEPR}){{3}}\d{{4}}{RB}"
+                         rf"|{LB}\d{{4}}{SEPR}\d{{6}}{SEPR}\d{{4,5}}{RB}",
                          text):
         if not luhn_ok(_digits(m.group())):
             add("N2", "CREDIT_CARD", m)  # grouped separators present
-    for m in re.finditer(r"\b\d{9}\b", text):
+    for m in re.finditer(LB + r"\d{9}" + RB, text):
         if not aba_full_ok(m.group()) and _context(
                 text, m.start(), m.end(), "ABA_ROUTING"):
             add("N2", "ABA_ROUTING", m)
@@ -557,20 +576,21 @@ def collect_near_misses(text, state, source):
                 ssn_valid(d[:3], d[3:5], d[5:])
                 or itin_valid(d[:3], d[3:5], d[5:])):
             add("N2", "SSN", m)  # compact, context, invalid range
-    for m in re.finditer(r"\b1?(\d{3})(\d{3})(\d{4})\b", text):
+    for m in re.finditer(LB + r"1?(\d{3})(\d{3})(\d{4})" + RB, text):
         if _context(text, m.start(), m.end(), "PHONE") and (
                 m.group(1)[0] in "01" or m.group(2)[0] in "01"):
             add("N2", "PHONE", m)  # compact, context, invalid NANP
 
     # N3: length-off-by-one, separators or context required.
-    for m in re.finditer(rf"\b\d{{3}}{SEP}\d{{2}}{SEP}\d{{3}}\b"
-                         rf"|\b\d{{3}}{SEP}\d{{2}}{SEP}\d{{5}}\b",
+    for m in re.finditer(rf"{LB}\d{{3}}{SEPR}\d{{2}}{SEPR}\d{{3}}{RB}"
+                         rf"|{LB}\d{{3}}{SEPR}\d{{2}}{SEPR}\d{{5}}{RB}",
                          text):
         add("N3", "SSN", m)
-    for m in re.finditer(rf"\b\d{{3}}{SEP}\d{{3}}{SEP}\d{{3}}\b",
+    for m in re.finditer(rf"{LB}\d{{3}}{SEPR}\d{{3}}{SEPR}\d{{3}}{RB}",
                          text):
         add("N3", "PHONE", m)
-    for m in re.finditer(r"\b\d{8}\b|\b\d{10}\b", text):
+    for m in re.finditer(LB + r"\d{8}" + RB + "|" +
+                         LB + r"\d{10}" + RB, text):
         if _context(text, m.start(), m.end(), "ABA_ROUTING"):
             add("N3", "ABA_ROUTING", m)
 
@@ -624,7 +644,7 @@ def never_egress_cls(value):
     # Contextual compact form anywhere in the cell ("SSN 123456789"
     # in an Employee column): the whole cell must not become a
     # placeholder with the raw identifier in the vault.
-    for m in re.finditer(r"\b\d{9}\b", value):
+    for m in re.finditer(LB + r"\d{9}" + RB, value):
         d = m.group()
         if _context(value, m.start(), m.end(), "SSN"):
             if ssn_valid(d[:3], d[3:5], d[5:]):
@@ -745,28 +765,50 @@ def process_table(rows, state, source, use_presidio=False):
         # shipped the account clean under a blank rendered
         # header. The account may be embedded in the cell
         # ("Checking 987654321012"), not only the whole cell.
-        # But later account-shaped values only count when the
-        # candidate itself carries at least two header labels:
-        # a ledger row ("Bank account fee,Debit,10,") has one
-        # label and an amount, and an unrelated later
-        # transaction in its description column does not make
-        # it a displaced header.
+        # Later account-shaped values count as header evidence
+        # when the candidate carries at least two header labels,
+        # OR when the row-1 cell above its drop column matches
+        # no policy pattern at all (blank title cell, or title
+        # text): then column policy plainly does not apply to
+        # that column. The label count alone was not enough —
+        # "Operating Bank Account", "Bank Account (USD)", and
+        # "Payee legal name" are policy-bearing headers whose
+        # extra words fall outside the fixed label vocabulary,
+        # and each shipped its account clean under a numeric
+        # header cell. A ledger row ("Bank account fee,Debit,
+        # 10,") stays data either way: one label, and the cell
+        # above its drop-shaped description is a real
+        # classified header ("Description"), so an unrelated
+        # later transaction in that column does not make it a
+        # displaced header.
         drop_cols = [i for i, c in enumerate(row)
                      if normalize_header(c) in drops - head_drops]
         header_labels = sum(
             1 for c in row
             if _is_header_label(c, state.policy))
+        unclassified_drop_header = any(
+            i >= len(header)
+            or _header_signals([header[i]], state.policy)[0] == 0
+            for i in drop_cols)
         account_under_drop = (
-            header_has_blank and header_labels >= 2 and any(
+            (header_labels >= 2 or unclassified_drop_header)
+            and any(
                 i < len(later)
                 and any(len(_digits(m.group())) >= 8
                         for m in ACCOUNT_RUN_RE.finditer(
                             later[i] or ""))
                 for later in body[idx - 1:] for i in drop_cols))
-        if ((label_like or account_under_drop)
-                and drops - head_drops and signals >= 2
-                and (any(not (h or "").strip() for h in header)
-                     or signals > head_signals)):
+        # Account-shaped data under a displaced drop header is
+        # evidence enough on its own — a title row whose own
+        # cells happen to match policy words ("Amount,Date,
+        # Total") must not outvote it. The label-like path
+        # still needs a blank or a signal lead, so a real
+        # header over ordinary data rows does not stop.
+        if (drops - head_drops and signals >= 2
+                and (account_under_drop
+                     or (label_like
+                         and (header_has_blank
+                              or signals > head_signals)))):
             raise ValueError(
                 f"{source}: row {idx} looks like the real header "
                 f"({', '.join(c for c in row if c)}) under a "
@@ -1205,14 +1247,14 @@ def egress_lint(packet, state):
                 # A raw email/phone/IP that reached the packet by a
                 # path that never placeholdered it (metadata etc.).
                 problems.append(f"unredacted {cls} still in packet")
-    for m in re.finditer(r"\b\d{9}\b", packet):
+    for m in re.finditer(LB + r"\d{9}" + RB, packet):
         d = m.group()
         if _context(packet, m.start(), m.end(), "SSN") and (
                 ssn_valid(d[:3], d[3:5], d[5:])
                 or itin_valid(d[:3], d[3:5], d[5:])):
             problems.append("never-egress compact SSN/ITIN still "
                             "in packet")
-    for m in re.finditer(r"\b1?(\d{3})(\d{3})(\d{4})\b", packet):
+    for m in re.finditer(LB + r"1?(\d{3})(\d{3})(\d{4})" + RB, packet):
         if _context(packet, m.start(), m.end(), "PHONE") and \
                 m.group(1)[0] not in "01" and \
                 m.group(2)[0] not in "01" and \
@@ -1266,14 +1308,14 @@ def egress_lint(packet, state):
         for variant in variants:
             if variant in state.allow:
                 continue
-            if re.search(r"(?<!\w)" + re.escape(variant) + r"(?!\w)",
-                         packet, re.I):
+            if re.search(r"(?<![0-9A-Za-z])" + re.escape(variant)
+                         + r"(?![0-9A-Za-z])", packet, re.I):
                 problems.append(f"deny-list value still in packet: "
                                 f"{variant!r}")
     for ph, original in state.vault.items():
         if original and re.search(
-                r"(?<!\w)" + re.escape(original) + r"(?!\w)",
-                packet, re.I):
+                r"(?<![0-9A-Za-z])" + re.escape(original)
+                + r"(?![0-9A-Za-z])", packet, re.I):
             problems.append(f"vault value still in packet ({ph})")
     # Accumulated unresolved near-misses block even when the
     # flagged value was removed from the packet (placeholder
@@ -2381,6 +2423,76 @@ def selftest():
               and probs == []
               and bool(egress_lint(
                   "Bank account 1234-12-11-3456\n", probe)))
+
+        # --- Re-review of 6d2e1a9: one seeded check per finding ---
+        # Policy-bearing headers outside the fixed label
+        # vocabulary ("Operating Bank Account", "Bank Account
+        # (USD)", "Payee legal name") under a title row with a
+        # numeric header cell still stop; the ledger fixture
+        # above stays data.
+        title_stops = []
+        for n, hdr in enumerate((
+                "Payee,Operating Bank Account,1",
+                "Payee,Bank Account (USD),1",
+                "Payee legal name,Bank Acct,1")):
+            (td / f"titlevocab{n}.csv").write_text(
+                f"Vendor Report,,\n{hdr}\n"
+                "Acme,987654321012,5\n", encoding="utf-8")
+            try:
+                run([td / f"titlevocab{n}.csv"],
+                    td / f"outtitlevocab{n}",
+                    td / "deny-list.txt", td / "empty2.txt", None)
+                title_stops.append(False)
+            except ValueError as e:
+                title_stops.append(
+                    "title row" in str(e)
+                    and not (td / f"outtitlevocab{n}"
+                             / "packet.md").exists())
+        check("title row over non-vocabulary header stops",
+              all(title_stops))
+
+        # Separator runs at group boundaries mask like single
+        # separators, in prose and in egress lint.
+        (td / "seprun.txt").write_text(
+            "SSN 123 - 45 - 6789\n"
+            "SSN 124--46--6790\n"
+            "ITIN 912 - 70 - 1234\n"
+            "EIN 12 - 3456789\n"
+            "Card 4111 - 1111 - 1111 - 1111\n",
+            encoding="utf-8")
+        st, probs = run([td / "seprun.txt"], td / "outseprun",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outseprun" / "packet.md").read_text(
+            encoding="utf-8")
+        probe = State([], set(), DEFAULT_POLICY)
+        check("separator-run identifiers masked",
+              all(v not in pkt for v in (
+                  "123 - 45", "124--46", "912 - 70",
+                  "12 - 3456789", "4111 - 1111"))
+              and probs == []
+              and bool(egress_lint(
+                  "SSN 123 - 45 - 6789\n", probe)))
+
+        # Underscore delimiters do not hide an identifier: in
+        # a source filename, in prose, and in egress lint.
+        (td / "employee_123-45-6789.txt").write_text(
+            "notes\n", encoding="utf-8")
+        (td / "underscore.txt").write_text(
+            "file employee_124-46-6790_backup\n"
+            "bank_account_987654321012\n", encoding="utf-8")
+        st, probs = run([td / "employee_123-45-6789.txt",
+                         td / "underscore.txt"],
+                        td / "outunderscore",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outunderscore" / "packet.md").read_text(
+            encoding="utf-8")
+        check("underscore-delimited identifiers masked",
+              "123-45-6789" not in pkt
+              and "124-46-6790" not in pkt
+              and "987654321012" not in pkt
+              and probs == []
+              and bool(egress_lint(
+                  "employee_123-45-6789.txt\n", probe)))
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
