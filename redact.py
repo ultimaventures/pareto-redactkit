@@ -304,21 +304,36 @@ RECOGNIZERS = [
 ACCOUNT_SEP = (r"(?:[ \u00a0\u202f]*"
                r"(?:[-\u2010-\u2015\u2212][ \u00a0\u202f]*)+"
                r"|[ \u00a0\u202f]+|\.+)")
-# Any four-digit year: a following 1899-12-01 or 2100-12-01 is
-# still a whole date to keep, not account digits to swallow.
-_DATE_CORE = (r"(?:\d{4}[-/.](?:0?[1-9]|1[0-2])[-/.]"
+# Plausible years only (1800-2199): a following 1899-12-01 or
+# 2100-12-01 is still a whole date to keep, not account digits
+# to swallow, but "1234-12-11" and "12-11-3456" are grouped
+# account numbers whose groups merely look date-shaped — with
+# any four-digit year accepted they passed unmasked.
+_YEAR = r"(?:1[89]|2[01])\d{2}"
+_DATE_CORE = (r"(?:" + _YEAR + r"[-/.](?:0?[1-9]|1[0-2])[-/.]"
               r"(?:0?[1-9]|[12]\d|3[01])"
               r"|(?:0?[1-9]|[12]\d|3[01])[-/.]"
-              r"(?:0?[1-9]|[12]\d|3[01])[-/.]\d{4})")
-# A date only counts as whole when nothing numeric follows it:
-# "1234-12-11-2010-99" is a grouped account whose middle merely
-# looks like a date (the trailing -99 makes it an identifier),
-# and a date followed by spaces then more digits is a prefix,
-# not a standalone date. Both boundaries therefore reject a
-# separator run (one or more) leading to another digit.
-_DATE_END = r"(?!\d|[-. \u00a0\u202f\u2010-\u2015\u2212]+\d)"
+              r"(?:0?[1-9]|[12]\d|3[01])[-/.]" + _YEAR + r")")
+# A date only counts as whole when no account continuation
+# follows it, judged by the same separator rules as the run
+# itself: "1234-12-11-2010-99" is a grouped account whose
+# middle merely looks like a date (the trailing -99 makes it
+# an identifier), and a date followed by spaces then more
+# digits is a prefix, not a standalone date. But a dot never
+# carries a following space in ACCOUNT_SEP, so the sentence
+# boundary in "2026-12-01. 100 invoices" is not a numeric
+# continuation and the date stays whole.
+_DATE_END = r"(?!\d|" + ACCOUNT_SEP + r"\d)"
+# The following-date exemption inside a run applies only when
+# the date follows whitespace ("account 98765432 - 2026-12-01"
+# keeps the date). A date-shaped suffix attached by a dash
+# alone ("98765432-2026-12-01", "1234-2026-12-01") is
+# indistinguishable from grouped account digits, so it masks
+# with the account (fail closed) instead of stopping the run
+# short of eight digits and letting the account through.
 ACCOUNT_RUN = (r"(?<!\d)(?!" + _DATE_CORE + _DATE_END + r")"
-               r"\d(?:(?:" + ACCOUNT_SEP + r"(?!" + _DATE_CORE +
+               r"\d(?:(?:" + ACCOUNT_SEP +
+               r"(?!(?<=[ \u00a0\u202f])" + _DATE_CORE +
                _DATE_END + r"))?\d){7,}")
 ACCOUNT_RUN_RE = re.compile(ACCOUNT_RUN)
 BANK_ACCOUNT_RE = re.compile(
@@ -660,6 +675,30 @@ def _header_signals(row, policy):
     return signals, drops
 
 
+def _is_header_label(cell, policy):
+    """Cell is a header label, not a ledger description that
+    merely contains a policy word: a policy pattern matches and
+    every remaining word is header vocabulary ("Bank Acct",
+    "Bank Account Number"), where "Bank account fee" leaves
+    "fee" over and is data."""
+    h = normalize_header(cell or "")
+    if not h:
+        return False
+    patterns = (policy["drop_column_patterns"]
+                + policy["keep_column_patterns"]
+                + [p for pats in
+                   policy["placeholder_columns"].values()
+                   for p in pats])
+    for p in patterns:
+        m = re.search(p, h)
+        if m and all(w in ("bank", "number", "no", "id",
+                           "name", "type")
+                     for w in (h[:m.start()] + " "
+                               + h[m.end():]).split()):
+            return True
+    return False
+
+
 def process_table(rows, state, source, use_presidio=False):
     """rows: list[list[str]], first row header. Returns markdown."""
     if not rows:
@@ -704,15 +743,26 @@ def process_table(rows, state, source, use_presidio=False):
         # still the real header when the data under its drop
         # column is account-shaped — that combination once
         # shipped the account clean under a blank rendered
-        # header. The ledger row stays data: no account-shaped
-        # cell sits under its drop-matching column.
+        # header. The account may be embedded in the cell
+        # ("Checking 987654321012"), not only the whole cell.
+        # But later account-shaped values only count when the
+        # candidate itself carries at least two header labels:
+        # a ledger row ("Bank account fee,Debit,10,") has one
+        # label and an amount, and an unrelated later
+        # transaction in its description column does not make
+        # it a displaced header.
         drop_cols = [i for i, c in enumerate(row)
                      if normalize_header(c) in drops - head_drops]
-        account_under_drop = header_has_blank and any(
-            i < len(later)
-            and ACCOUNT_RUN_RE.fullmatch((later[i] or "").strip())
-            and len(_digits(later[i])) >= 8
-            for later in body[idx - 1:] for i in drop_cols)
+        header_labels = sum(
+            1 for c in row
+            if _is_header_label(c, state.policy))
+        account_under_drop = (
+            header_has_blank and header_labels >= 2 and any(
+                i < len(later)
+                and any(len(_digits(m.group())) >= 8
+                        for m in ACCOUNT_RUN_RE.finditer(
+                            later[i] or ""))
+                for later in body[idx - 1:] for i in drop_cols))
         if ((label_like or account_under_drop)
                 and drops - head_drops and signals >= 2
                 and (any(not (h or "").strip() for h in header)
@@ -2247,6 +2297,90 @@ def selftest():
               and "[BANK_ACCOUNT-REMOVED] 1899-12-01" in pkt
               and "[BANK_ACCOUNT-REMOVED] 2100-12-01" in pkt
               and probs == [])
+
+        # --- Re-review of 01c046b: one seeded check per finding ---
+        # A sentence boundary after a following date is not a
+        # numeric continuation: the date and the next sentence
+        # stay, the account masks.
+        (td / "acctsent.txt").write_text(
+            "Bank account 987654321012 2026-12-01. "
+            "100 invoices were paid.\n", encoding="utf-8")
+        st, probs = run([td / "acctsent.txt"], td / "outacctsent",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outacctsent" / "packet.md").read_text(
+            encoding="utf-8")
+        check("sentence boundary after following date kept",
+              "987654321012" not in pkt
+              and "[BANK_ACCOUNT-REMOVED] 2026-12-01. "
+                  "100 invoices were paid." in pkt
+              and probs == [])
+
+        # An account embedded in a cell under the suspected
+        # header's drop column still stops the title-row guard.
+        (td / "titleembed.csv").write_text(
+            "Vendor Report,,\nPayee,Bank Acct,1\n"
+            "Acme,Checking 987654321012,5\n", encoding="utf-8")
+        try:
+            run([td / "titleembed.csv"], td / "outtitleembed",
+                td / "deny-list.txt", td / "empty2.txt", None)
+            check("title row over embedded account stops", False)
+        except ValueError as e:
+            check("title row over embedded account stops",
+                  "title row" in str(e)
+                  and not (td / "outtitleembed"
+                           / "packet.md").exists())
+
+        # A later account-shaped ledger value does not turn an
+        # amount row into a suspected header: the candidate
+        # carries one header label, not two.
+        (td / "ledgerlater.csv").write_text(
+            "Description,Type,Value,\n"
+            "Bank account fee,Debit,10,\n"
+            "98765432,Debit,20,\n", encoding="utf-8")
+        st, probs = run([td / "ledgerlater.csv"],
+                        td / "outledgerlater",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outledgerlater" / "packet.md").read_text(
+            encoding="utf-8")
+        check("later ledger account row stays data",
+              "Bank account fee" in pkt and probs == [])
+
+        # Date-shaped suffixes with implausible years mask as
+        # grouped accounts in prose and Account cells, and
+        # lint flags the raw form; plausible following dates
+        # after whitespace stay, a dash-attached date masks
+        # with the account (fail closed).
+        (td / "acctdatesuffix.txt").write_text(
+            "Bank account 1234-12-11-3456\n"
+            "Bank account 98765-12-11-3456\n"
+            "Bank account 1234-12-11\n"
+            "Bank account 98765432 - 2026-12-01\n"
+            "Bank account 98765433 12-01-2026\n"
+            "Bank account 98765434 1899-12-01\n"
+            "Bank account 98765435 2100-12-01\n"
+            "Bank account 98765436-2026-12-01\n",
+            encoding="utf-8")
+        (td / "acctdatesuffix.csv").write_text(
+            "Account,Amount\n1234-12-11-3456,10\n",
+            encoding="utf-8")
+        st, probs = run([td / "acctdatesuffix.txt",
+                         td / "acctdatesuffix.csv"],
+                        td / "outacctdatesuffix",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outacctdatesuffix" / "packet.md").read_text(
+            encoding="utf-8")
+        probe = State([], set(), DEFAULT_POLICY)
+        check("date-shaped account suffix masked, dates kept",
+              all(v not in pkt for v in (
+                  "1234-12-11-3456", "98765-12-11-3456",
+                  "1234-12-11", "98765432", "98765433",
+                  "98765434", "98765435", "98765436"))
+              and pkt.count("2026-12-01") == 1
+              and "12-01-2026" in pkt
+              and "1899-12-01" in pkt and "2100-12-01" in pkt
+              and probs == []
+              and bool(egress_lint(
+                  "Bank account 1234-12-11-3456\n", probe)))
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
