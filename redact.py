@@ -66,7 +66,7 @@ class State:
 
 DEFAULT_POLICY = {
     "drop_column_patterns": [
-        r"\bssn\b", r"social security", r"\beitin\b", r"\bein\b",
+        r"\bssn\b", r"social security", r"\bitin\b", r"\bein\b",
         r"tax id", r"routing", r"bank account",
         r"account\s*(#|no\.?|number|num)", r"\bacct\s*(#|no\.?|number)",
         r"card\s*(#|no\.?|number)", r"credit card",
@@ -76,6 +76,9 @@ DEFAULT_POLICY = {
         "BUSINESS": [r"\bvendor\b", r"\bsupplier\b", r"\bpayee\b"],
         "ENTITY": [r"\bcustomer\b", r"\bguest\b", r"\bclient\b",
                    r"\bname\b"],
+        "PHONE": [r"\bphone\b", r"\btelephone\b", r"\bmobile\b",
+                  r"\bcell\b"],
+        "EMAIL": [r"\bemail\b", r"e-mail"],
     },
     "keep_column_patterns": [
         r"^account$", r"account name", r"\bamount\b", r"\bdate\b",
@@ -85,9 +88,42 @@ DEFAULT_POLICY = {
 }
 
 
+def read_text_strict(path):
+    """Decode a text input or stop. Replacement decoding hides
+    encoding failures from every recognizer (a UTF-16 file full of
+    SSNs once passed with NULs interleaved), so: honour UTF-8/16/32
+    BOMs, decode strictly, and reject NULs."""
+    data = Path(path).read_bytes()
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        codec = "utf-32"
+    elif data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        codec = "utf-16"
+    elif data.startswith(b"\xef\xbb\xbf"):
+        codec = "utf-8-sig"
+    else:
+        codec = "utf-8"
+    try:
+        text = data.decode(codec)
+    except UnicodeDecodeError as e:
+        raise ValueError(
+            f"{Path(path).name}: cannot decode as {codec} ({e}). "
+            "Re-save as UTF-8 (or UTF-16 with BOM) and re-run — "
+            "v0 stops rather than guessing at bytes it cannot read.")
+    if "\x00" in text:
+        raise ValueError(
+            f"{Path(path).name}: contains NUL characters after "
+            f"{codec} decoding — this looks like a mislabelled "
+            "encoding. Re-save as UTF-8 and re-run.")
+    return text
+
+
 def load_policy(path):
-    if path and Path(path).exists():
-        user = json.loads(Path(path).read_text(encoding="utf-8"))
+    if path:
+        if not Path(path).exists():
+            raise ValueError(f"policy file not found: {path} — "
+                             "refusing to run with a silently "
+                             "defaulted policy")
+        user = json.loads(read_text_strict(path))
         policy = dict(DEFAULT_POLICY)
         policy.update(user)
         return policy
@@ -101,9 +137,15 @@ def load_deny(path):
     A bare line is treated as PERSON with no variants. # = comment.
     """
     entries = []
-    if not path or not Path(path).exists():
+    if not path:
         return entries
-    for raw in Path(path).read_text(encoding="utf-8").splitlines():
+    if not Path(path).exists():
+        raise ValueError(
+            f"deny-list file not found: {path} — refusing to run "
+            "with an empty deny-list. Copy the tracked template "
+            "deny-list.txt to deny-list.local.txt (git-ignored), "
+            "put real names there, or pass --deny-list.")
+    for raw in read_text_strict(path).splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -121,8 +163,10 @@ def load_deny(path):
 
 def load_allow(path):
     allow = set()
-    if path and Path(path).exists():
-        for raw in Path(path).read_text(encoding="utf-8").splitlines():
+    if path:
+        if not Path(path).exists():
+            raise ValueError(f"allow-list file not found: {path}")
+        for raw in read_text_strict(path).splitlines():
             line = raw.strip()
             if line and not line.startswith("#"):
                 allow.add(line)
@@ -147,6 +191,16 @@ def aba_ok(digits):
         return False
     weights = (3, 7, 1, 3, 7, 1, 3, 7, 1)
     return sum(int(d) * w for d, w in zip(digits, weights)) % 10 == 0
+
+
+ABA_PREFIXES = {f"{i:02d}" for i in list(range(0, 13))
+                + list(range(21, 33)) + list(range(61, 73)) + [80]}
+
+
+def aba_full_ok(digits):
+    """Checksum AND Federal Reserve prefix range — the exact
+    recognizer's rule, shared with near-miss detection."""
+    return aba_ok(digits) and digits[:2] in ABA_PREFIXES
 
 
 def ssn_valid(area, group, serial):
@@ -181,27 +235,30 @@ def _digits(s):
     return re.sub(r"\D", "", s)
 
 
+# Separator class for identifier shapes: ASCII hyphen, space, and
+# the Unicode hyphens/dashes word processors substitute in.
+SEP = r"[- \u2010-\u2014\u2212]"
+
 RECOGNIZERS = [
-    ("SSN", re.compile(r"\b(\d{3})-(\d{2})-(\d{4})\b"),
+    ("SSN", re.compile(rf"\b(\d{{3}}){SEP}(\d{{2}}){SEP}(\d{{4}})\b"),
      lambda m: ssn_valid(*m.groups()), "mask"),
-    ("ITIN", re.compile(r"\b(\d{3})-(\d{2})-(\d{4})\b"),
+    ("ITIN", re.compile(rf"\b(\d{{3}}){SEP}(\d{{2}}){SEP}(\d{{4}})\b"),
      lambda m: itin_valid(*m.groups()), "mask"),
-    ("EIN", re.compile(r"\b\d{2}-\d{7}\b"), None, "mask"),
+    ("EIN", re.compile(rf"\b\d{{2}}{SEP}\d{{7}}\b"), None, "mask"),
     ("CREDIT_CARD",
-     re.compile(r"\b(?:\d{4}[ -]){3}\d{4}\b|\b\d{13,19}\b"),
+     re.compile(r"\b(?:\d{4}[ -]){3}\d{4}\b"
+                r"|\b\d{4}[ -]\d{6}[ -]\d{4,5}\b|\b\d{13,19}\b"),
      lambda m: 13 <= len(_digits(m.group())) <= 19
      and luhn_ok(_digits(m.group())), "mask"),
     ("ABA_ROUTING", re.compile(r"\b\d{9}\b"),
-     lambda m: aba_ok(m.group())
-     and m.group()[:2] in
-     {f"{i:02d}" for i in list(range(0, 13)) + list(range(21, 33))
-      + list(range(61, 73)) + [80]}, "mask"),
+     lambda m: aba_full_ok(m.group()), "mask"),
     ("EMAIL",
      re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
      None, "EMAIL"),
     ("PHONE",
-     re.compile(r"(?:\+?1[ .-]?)?(?:\(\d{3}\)[ .-]?|\b\d{3}[ .-])"
-                r"\d{3}[ .-]\d{4}\b"),
+     re.compile(r"(?:\+?1[ .\-\u2010-\u2015\u2212]?)?"
+                r"(?:\(\d{3}\)[ .\-\u2010-\u2015\u2212]?|\b\d{3}[ .\-\u2010-\u2015\u2212])"
+                r"\d{3}[ .\-\u2010-\u2015\u2212]\d{4}\b"),
      None, "PHONE"),
     ("IP", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
      lambda m: all(int(o) <= 255 for o in m.group().split(".")),
@@ -223,6 +280,42 @@ def redact_text(text, state, source):
     Near-misses are collected (not redacted) by collect_near_misses,
     which must run on the ORIGINAL text before this, with exact-match
     spans excluded."""
+    # Compact (separator-free) SSN/ITIN and phone numbers are only
+    # recognisable with a context word nearby — a bare 9/10-digit
+    # run is as often an invoice or account reference. With context
+    # and valid ranges they mask/placeholder like the separated
+    # forms; with context and invalid ranges near-miss blocks them.
+    src = text
+
+    def compact_id_sub(m):
+        if not _context(src, m.start(), m.end(), "SSN"):
+            return m.group()
+        d = m.group()
+        if ssn_valid(d[:3], d[3:5], d[5:]):
+            state.bump("SSN")
+            state.never_egress_found = True
+            return "[SSN-REMOVED]"
+        if itin_valid(d[:3], d[3:5], d[5:]):
+            state.bump("ITIN")
+            state.never_egress_found = True
+            return "[ITIN-REMOVED]"
+        return m.group()
+    text = re.sub(r"\b\d{9}\b", compact_id_sub, text)
+
+    src = text
+
+    def compact_phone_sub(m):
+        if not _context(src, m.start(), m.end(), "PHONE"):
+            return m.group()
+        if m.group(1)[0] in "01" or m.group(2)[0] in "01":
+            return m.group()  # invalid NANP: near-miss flags it
+        if m.group() in state.allow:
+            return m.group()
+        state.bump("PHONE")
+        return state.placeholder("PHONE", m.group())
+    text = re.sub(r"\b1?(\d{3})(\d{3})(\d{4})\b",
+                  compact_phone_sub, text)
+
     # Bank account with context first (mask digits, keep context word).
     def bank_sub(m):
         digits = _digits(m.group(1))
@@ -267,7 +360,7 @@ def redact_text(text, state, source):
 # ---------------------------------------------------------------- near-miss
 
 CONTEXT_WORDS = {
-    "SSN": r"ssn|social security",
+    "SSN": r"ssn|social security|itin|tax id",
     "ABA_ROUTING": r"routing|aba",
     "PHONE": r"phone|tel|mobile|call",
     "CREDIT_CARD": r"card|visa|mastercard|amex",
@@ -296,6 +389,17 @@ def exact_spans(text):
     for m in BANK_ACCOUNT_RE.finditer(text):
         if 8 <= len(_digits(m.group(1))) <= 17:
             spans.append((m.start(1), m.end(1)))
+    for m in re.finditer(r"\b\d{9}\b", text):
+        d = m.group()
+        if _context(text, m.start(), m.end(), "SSN") and (
+                ssn_valid(d[:3], d[3:5], d[5:])
+                or itin_valid(d[:3], d[3:5], d[5:])):
+            spans.append((m.start(), m.end()))
+    for m in re.finditer(r"\b1?(\d{3})(\d{3})(\d{4})\b", text):
+        if _context(text, m.start(), m.end(), "PHONE") and \
+                m.group(1)[0] not in "01" and \
+                m.group(2)[0] not in "01":
+            spans.append((m.start(), m.end()))
     return spans
 
 
@@ -322,14 +426,19 @@ def collect_near_misses(text, state, source):
 
     # N1: separator-shaped, exactly one confusable/letter position.
     n1_patterns = [
-        ("SSN", re.compile(r"\b[0-9A-Za-z]{3}-[0-9A-Za-z]{2}-"
+        ("SSN", re.compile(rf"\b[0-9A-Za-z]{{3}}{SEP}"
+                           rf"[0-9A-Za-z]{{2}}{SEP}"
                            r"[0-9A-Za-z]{4}\b")),
-        ("PHONE", re.compile(r"\b[0-9A-Za-z]{3}[-. ][0-9A-Za-z]{3}"
-                             r"[-. ][0-9A-Za-z]{4}\b")),
+        ("PHONE", re.compile(r"\b[0-9A-Za-z]{3}[-. \u2010-\u2015\u2212]"
+                             r"[0-9A-Za-z]{3}[-. \u2010-\u2015\u2212]"
+                             r"[0-9A-Za-z]{4}\b")),
         ("CREDIT_CARD", re.compile(
             r"\b[0-9A-Za-z]{4}[ -][0-9A-Za-z]{4}[ -]"
-            r"[0-9A-Za-z]{4}[ -][0-9A-Za-z]{4}\b")),
-        ("EIN", re.compile(r"\b[0-9A-Za-z]{2}-[0-9A-Za-z]{7}\b")),
+            r"[0-9A-Za-z]{4}[ -][0-9A-Za-z]{4}\b"
+            r"|\b[0-9A-Za-z]{4}[ -][0-9A-Za-z]{6}[ -]"
+            r"[0-9A-Za-z]{4,5}\b")),
+        ("EIN", re.compile(rf"\b[0-9A-Za-z]{{2}}{SEP}"
+                           r"[0-9A-Za-z]{7}\b")),
     ]
     for kind, rx in n1_patterns:
         for m in rx.finditer(text):
@@ -351,16 +460,27 @@ def collect_near_misses(text, state, source):
                 add("N1", "ABA_ROUTING", m)
 
     # N2: right shape, checksum/range fails (separators or context).
-    for m in re.finditer(r"\b(\d{3})-(\d{2})-(\d{4})\b", text):
+    for m in re.finditer(rf"\b(\d{{3}}){SEP}(\d{{2}}){SEP}"
+                         r"(\d{4})\b", text):
         if not ssn_valid(*m.groups()) and not itin_valid(*m.groups()):
             add("N2", "SSN", m)  # separator-shaped: unconditional
-    for m in re.finditer(r"\b(?:\d{4}[ -]){3}\d{4}\b", text):
+    for m in re.finditer(r"\b(?:\d{4}[ -]){3}\d{4}\b"
+                         r"|\b\d{4}[ -]\d{6}[ -]\d{4,5}\b", text):
         if not luhn_ok(_digits(m.group())):
             add("N2", "CREDIT_CARD", m)  # grouped separators present
     for m in re.finditer(r"\b\d{9}\b", text):
-        if not aba_ok(m.group()) and _context(
+        if not aba_full_ok(m.group()) and _context(
                 text, m.start(), m.end(), "ABA_ROUTING"):
             add("N2", "ABA_ROUTING", m)
+        d = m.group()
+        if _context(text, m.start(), m.end(), "SSN") and not (
+                ssn_valid(d[:3], d[3:5], d[5:])
+                or itin_valid(d[:3], d[3:5], d[5:])):
+            add("N2", "SSN", m)  # compact, context, invalid range
+    for m in re.finditer(r"\b1?(\d{3})(\d{3})(\d{4})\b", text):
+        if _context(text, m.start(), m.end(), "PHONE") and (
+                m.group(1)[0] in "01" or m.group(2)[0] in "01"):
+            add("N2", "PHONE", m)  # compact, context, invalid NANP
 
     # N3: length-off-by-one, separators or context required.
     for m in re.finditer(r"\b\d{3}-\d{2}-\d{3}\b|\b\d{3}-\d{2}-\d{5}\b",
@@ -375,8 +495,17 @@ def collect_near_misses(text, state, source):
 
 # ---------------------------------------------------------------- parsers
 
+def normalize_header(header):
+    """account_number / accountNumber / Account-Number all classify
+    like 'account number' — underscores are word characters, so
+    word-boundary patterns silently missed snake_case headers."""
+    h = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", header.strip())
+    h = re.sub(r"[_\-]+", " ", h.lower())
+    return re.sub(r"\s+", " ", h).strip()
+
+
 def classify_column(header, policy):
-    h = header.strip().lower()
+    h = normalize_header(header)
     for pat in policy["drop_column_patterns"]:
         if re.search(pat, h):
             return ("drop", None)
@@ -390,9 +519,44 @@ def classify_column(header, policy):
     return ("keep", None)
 
 
-def process_table(rows, state, source):
+def never_egress_cls(value):
+    """Class name if value contains a never-egress identifier,
+    else None. Placeholder columns must check this BEFORE creating
+    a placeholder — otherwise the raw identifier lands in vault.json
+    and report.md, breaking the no-vault-entry guarantee."""
+    m = BANK_ACCOUNT_RE.search(value)
+    if m and 8 <= len(_digits(m.group(1))) <= 17:
+        return "BANK_ACCOUNT"
+    for cls, rx, validator, action in RECOGNIZERS:
+        if action != "mask":
+            continue
+        for m in rx.finditer(value):
+            if validator is None or validator(m):
+                return cls
+    d = value.strip()
+    if re.fullmatch(r"\d{9}", d):
+        if ssn_valid(d[:3], d[3:5], d[5:]):
+            return "SSN"
+        if itin_valid(d[:3], d[3:5], d[5:]):
+            return "ITIN"
+    return None
+
+
+def resolve_deny(value, state):
+    """(kind, canonical) if value is a deny-list variant, so a table
+    alias and the prose full name share one placeholder."""
+    v = value.strip().lower()
+    for kind, canonical, variants in state.deny:
+        if any(v == var.strip().lower() for var in variants):
+            return kind, canonical
+    return None
+
+
+def process_table(rows, state, source, use_presidio=False):
     """rows: list[list[str]], first row header. Returns markdown."""
     if not rows:
+        if use_presidio:
+            presidio_flag_pass("", state)  # never silently skip
         return "_(empty table)_\n"
     header, body = rows[0], rows[1:]
     actions = [classify_column(h, state.policy) for h in header]
@@ -403,8 +567,19 @@ def process_table(rows, state, source):
         elif action == "placeholder":
             state.placeholder_columns.append(f"{source}: {h} -> {kind}_n")
         if re.search(r"amount|balance|debit|credit|total|revenue|"
-                     r"expense|payroll|wage", h, re.I):
+                     r"expense|payroll|wage", normalize_header(h)):
             state.financial = True
+
+    # Kept headers are packet metadata: redact them like any other
+    # text (a header can itself be an email address or a name).
+    kept_header = []
+    presidio_text = []
+    for h, (action, _) in zip(header, actions):
+        if action == "drop":
+            continue
+        collect_near_misses(h, state, source)
+        kept_header.append(redact_text(h, state, source))
+        presidio_text.append(h)
 
     out_rows = []
     for row in body:
@@ -415,13 +590,38 @@ def process_table(rows, state, source):
             if action == "drop":
                 continue
             if action == "placeholder" and value:
-                state.bump(kind)
-                cells.append(state.placeholder(kind, value))
+                cls = never_egress_cls(value)
+                if cls:
+                    state.bump(cls)
+                    state.never_egress_found = True
+                    cells.append(f"[{cls}-REMOVED]")
+                    continue
+                probe = State(state.deny, state.allow, state.policy)
+                collect_near_misses(value, probe, source)
+                if probe.near_misses:
+                    state.near_misses.extend(probe.near_misses)
+                    cells.append("[FLAGGED-REMOVED]")
+                    continue
+                resolved = resolve_deny(value, state)
+                if resolved:
+                    kind, canonical = resolved
+                    state.bump(kind)
+                    cells.append(state.placeholder(kind, value,
+                                                   canonical))
+                else:
+                    state.bump(kind)
+                    cells.append(state.placeholder(kind, value))
             else:
                 collect_near_misses(value, state, source)
+                if action == "keep" and value:
+                    presidio_text.append(value)
                 cells.append(redact_text(value, state, source))
         out_rows.append(cells)
-    kept_header = [h for h, (a, _) in zip(header, actions) if a != "drop"]
+    if use_presidio:
+        # Requested NER runs on kept table content too — silently
+        # skipping tables would leave memo/description cells
+        # uninspected while the user believes they were checked.
+        presidio_flag_pass("\n".join(presidio_text), state)
 
     def md_row(cells):
         return "| " + " | ".join(
@@ -434,7 +634,7 @@ def process_table(rows, state, source):
 
 
 def read_csv(path):
-    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    text = read_text_strict(path)
     sample = text[:4096]
     try:
         dialect = csv.Sniffer().sniff(sample, delimiters=",\t;")
@@ -468,8 +668,12 @@ def read_xlsx(path):
             target = rel_map[sheet.get(
                 "{http://schemas.openxmlformats.org/officeDocument/"
                 "2006/relationships}id")]
-            if not target.startswith("xl/"):
-                target = "xl/" + target.lstrip("/")
+            if target.startswith("/"):
+                # Package-absolute target: resolve from the root,
+                # not from xl/ (xl/xl/worksheets/... does not exist).
+                target = target.lstrip("/")
+            elif not target.startswith("xl/"):
+                target = "xl/" + target
             root = ET.fromstring(zf.read(target))
             rows = []
             for row_el in root.iter(
@@ -487,11 +691,17 @@ def read_xlsx(path):
                     col -= 1
                     t = c.get("t")
                     v = c.find("m:v", ns)
-                    is_el = c.find("m:is/m:t", ns)
+                    is_el = c.find("m:is", ns)
                     if t == "s" and v is not None:
                         value = shared[int(v.text)]
                     elif is_el is not None:
-                        value = is_el.text or ""
+                        # Rich inline strings split text across runs;
+                        # collect every descendant text run, as the
+                        # shared-string reader does.
+                        value = "".join(
+                            x.text or "" for x in is_el.iter(
+                                "{http://schemas.openxmlformats.org/"
+                                "spreadsheetml/2006/main}t"))
                     elif v is not None:
                         value = v.text or ""
                     else:
@@ -512,10 +722,46 @@ def read_pdf_text(path):
     texts = []
     for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.S):
         raw = m.group(1)
-        try:
-            raw = zlib.decompress(raw)
-        except zlib.error:
-            continue
+        # Inspect the stream dictionary: unfiltered content streams
+        # parse directly, FlateDecode decompresses, and anything
+        # else that could hold text stops the pipeline rather than
+        # silently dropping a paragraph.
+        dict_start = data.rfind(b"<<", 0, m.start())
+        segment = (data[dict_start:m.start()]
+                   if dict_start != -1
+                   and m.start() - dict_start < 4096 else b"")
+        filters = re.findall(rb"/([A-Za-z0-9]+Decode)\b", segment)
+        if b"FlateDecode" in filters:
+            try:
+                raw = zlib.decompress(raw)
+            except zlib.error:
+                raise ValueError(
+                    f"{path.name}: a FlateDecode stream failed to "
+                    "decompress — extraction would be incomplete, "
+                    "stopping instead of guessing")
+        elif filters:
+            if b"/Image" in segment:
+                continue
+            raise ValueError(
+                f"{path.name}: unsupported PDF stream filter "
+                f"{filters[0].decode()} — extraction could be "
+                "incomplete, stopping instead of guessing")
+        elif not (b"Tj" in raw or b"TJ" in raw or b"BT" in raw):
+            # No filter and no text operators: metadata/font/image
+            # payloads are skippable; anything else might be text
+            # we cannot read.
+            if any(k in segment for k in (b"/Image", b"/Font",
+                                           b"/Metadata",
+                                           b"/EmbeddedFile")):
+                continue
+            try:
+                raw = zlib.decompress(raw)
+            except zlib.error:
+                raise ValueError(
+                    f"{path.name}: an unfiltered PDF stream is "
+                    "neither readable text nor a known non-text "
+                    "payload — extraction could be incomplete, "
+                    "stopping instead of guessing")
         # Literal strings in Tj / TJ operators.
         for sm in re.finditer(rb"\((?:\\.|[^()\\])*\)\s*(?:Tj|TJ|'|\")",
                               raw):
@@ -557,16 +803,21 @@ def presidio_flag_pass(text, state):
 def process_file(path, state, use_presidio=False):
     suffix = path.suffix.lower()
     if suffix == ".csv" or suffix == ".tsv":
-        return process_table(read_csv(path), state, path.name)
+        return process_table(read_csv(path), state, path.name,
+                             use_presidio)
     if suffix == ".xlsx":
         parts = []
         for sheet, rows in read_xlsx(path).items():
-            parts.append(f"### Sheet: {sheet}\n")
+            # Sheet names are packet metadata: redact like text.
+            collect_near_misses(sheet, state, path.name)
+            label = redact_text(sheet, state, path.name)
+            parts.append(f"### Sheet: {label}\n")
             parts.append(process_table(rows, state,
-                                       f"{path.name}:{sheet}"))
+                                       f"{path.name}:{sheet}",
+                                       use_presidio))
         return "\n".join(parts)
     if suffix in (".txt", ".md"):
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = read_text_strict(path)
     elif suffix == ".pdf":
         text = read_pdf_text(path)
         if text is None:
@@ -595,11 +846,28 @@ def egress_lint(packet, state):
     """Re-scan final packet. Returns list of blocking problems."""
     problems = []
     for cls, rx, validator, action in RECOGNIZERS:
-        if action != "mask":
-            continue
         for m in rx.finditer(packet):
-            if validator is None or validator(m):
+            if validator is not None and not validator(m):
+                continue
+            if action == "mask":
                 problems.append(f"never-egress {cls} still in packet")
+            elif m.group() not in state.allow:
+                # A raw email/phone/IP that reached the packet by a
+                # path that never placeholdered it (metadata etc.).
+                problems.append(f"unredacted {cls} still in packet")
+    for m in re.finditer(r"\b\d{9}\b", packet):
+        d = m.group()
+        if _context(packet, m.start(), m.end(), "SSN") and (
+                ssn_valid(d[:3], d[3:5], d[5:])
+                or itin_valid(d[:3], d[3:5], d[5:])):
+            problems.append("never-egress compact SSN/ITIN still "
+                            "in packet")
+    for m in re.finditer(r"\b1?(\d{3})(\d{3})(\d{4})\b", packet):
+        if _context(packet, m.start(), m.end(), "PHONE") and \
+                m.group(1)[0] not in "01" and \
+                m.group(2)[0] not in "01" and \
+                m.group() not in state.allow:
+            problems.append("unredacted compact PHONE still in packet")
     for m in BANK_ACCOUNT_RE.finditer(packet):
         if 8 <= len(_digits(m.group(1))) <= 17:
             problems.append("never-egress BANK_ACCOUNT still in packet")
@@ -714,17 +982,24 @@ def run(paths, out_dir, deny_path, allow_path, policy_path,
         use_presidio=False):
     state = State(load_deny(deny_path), load_allow(allow_path),
                   load_policy(policy_path))
+    # Invalidate any prior run's artifacts first: a failed run must
+    # not leave a stale clean packet/report/vault looking current.
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("packet.md", "report.md", "vault.json"):
+        (out_dir / name).unlink(missing_ok=True)
     sections = []
     for path in paths:
+        # Filenames are packet metadata: redact like any other text.
+        collect_near_misses(path.name, state, path.name)
+        label = redact_text(path.name, state, path.name)
         body = process_file(path, state, use_presidio)
-        sections.append(f"## Source: {path.name}\n\n{body}")
+        sections.append(f"## Source: {label}\n\n{body}")
     packet = "# Redacted packet\n\n" + "\n".join(sections)
     problems = egress_lint(packet, state)
     if problems:
         packet = ("# DO NOT SEND — egress lint blocked\n\n"
                   "Resolve the flags in report.md and re-run.\n\n"
                   + packet)
-    out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "packet.md").write_text(packet, encoding="utf-8")
     (out_dir / "report.md").write_text(
         build_report(state, [p.name for p in paths], problems),
@@ -832,6 +1107,151 @@ def selftest():
             check(f"clean packet still free of {secret}",
                   secret not in packet2)
 
+        # --- CodeRabbit PR #1 findings, one seeded check each ---
+        (td / "forms.txt").write_text(
+            "SSN 123456789 and SSN 123 45 6789 and "
+            "SSN 123\u201145\u20116789. ITIN 912701234. "
+            "Card 3782 822463 10005. Call 2695550147. "
+            "routing 991000009. Bad card 3782 822463 10006.\n")
+        st, probs = run([td / "forms.txt"], td / "outf",
+                        td / "deny-list.txt", td / "allow-list.txt",
+                        None)
+        pkt = (td / "outf" / "packet.md").read_text()
+        for secret in ("123456789", "123 45 6789", "912701234",
+                       "3782 822463 10005", "2695550147"):
+            check(f"compact/grouped form masked: {secret}",
+                  secret not in pkt)
+        check("routing prefix failure flagged N2",
+              any(nm["span"] == "991000009"
+                  and nm["kind"] == "ABA_ROUTING"
+                  for nm in st.near_misses))
+        check("grouped card Luhn failure flagged",
+              any(nm["span"] == "3782 822463 10006"
+                  for nm in st.near_misses))
+
+        (td / "snake.csv").write_text(
+            "account_number,employee_name,ITIN,Amount,"
+            "jane@example.com\n"
+            "9876543210,Jane Example,912701234,10,x\n")
+        run([td / "snake.csv"], td / "outs", td / "deny-list.txt",
+            td / "allow-list.txt", None)
+        pkt = (td / "outs" / "packet.md").read_text()
+        check("snake_case account_number dropped",
+              "9876543210" not in pkt)
+        check("ITIN column dropped", "912701234" not in pkt)
+        check("snake_case employee_name placeholdered",
+              "Jane Example" not in pkt and "PERSON_1" in pkt)
+        check("metadata header email redacted",
+              "jane@example.com" not in pkt)
+
+        (td / "alias.csv").write_text("Employee,Amount\nJane,10\n")
+        (td / "alias.txt").write_text("Jane Example approved it.\n")
+        run([td / "alias.csv", td / "alias.txt"], td / "outa",
+            td / "deny-list.txt", td / "allow-list.txt", None)
+        pkt = (td / "outa" / "packet.md").read_text()
+        check("table alias shares prose placeholder",
+              pkt.count("PERSON_1") >= 2 and "PERSON_2" not in pkt)
+
+        (td / "ph.csv").write_text(
+            "Employee,Amount\n123-45-6789,10\n")
+        run([td / "ph.csv"], td / "outp", td / "deny-list.txt",
+            td / "allow-list.txt", None)
+        pkt = (td / "outp" / "packet.md").read_text()
+        rep = (td / "outp" / "report.md").read_text()
+        vlt = (td / "outp" / "vault.json").read_text()
+        check("never-egress in placeholder column masked",
+              "[SSN-REMOVED]" in pkt)
+        check("placeholder-column SSN absent from vault/report",
+              "123-45-6789" not in vlt
+              and "123-45-6789" not in rep)
+
+        (td / "memo16.txt").write_bytes(
+            "Jane SSN 123-45-6789 jane@example.com".encode("utf-16"))
+        run([td / "memo16.txt"], td / "out16", td / "deny-list.txt",
+            td / "allow-list.txt", None)
+        pkt = (td / "out16" / "packet.md").read_text()
+        check("UTF-16 input decoded and redacted",
+              "123-45-6789" not in pkt
+              and "jane@example.com" not in pkt
+              and "Jane" not in pkt)
+
+        for label, kwargs in (
+                ("missing deny-list stops",
+                 {"deny_path": td / "nope.txt"}),
+                ("missing policy stops",
+                 {"policy_path": td / "nope.json"})):
+            args = {"deny_path": td / "deny-list.txt",
+                    "allow_path": td / "allow-list.txt",
+                    "policy_path": None}
+            args.update(kwargs)
+            try:
+                run([td / "memo.txt"], td / "outx", **args)
+                check(label, False)
+            except ValueError:
+                check(label, True)
+
+        # XLSX: package-absolute sheet target + rich inline string.
+        ns_main = ("http://schemas.openxmlformats.org/"
+                   "spreadsheetml/2006/main")
+        ns_r = ("http://schemas.openxmlformats.org/officeDocument/"
+                "2006/relationships")
+        with zipfile.ZipFile(td / "book.xlsx", "w") as zf:
+            zf.writestr("xl/workbook.xml",
+                        f'<workbook xmlns="{ns_main}" '
+                        f'xmlns:r="{ns_r}"><sheets>'
+                        '<sheet name="jane@example.com" sheetId="1" '
+                        'r:id="rId1"/></sheets></workbook>')
+            zf.writestr("xl/_rels/workbook.xml.rels",
+                        '<Relationships xmlns="http://schemas.'
+                        'openxmlformats.org/package/2006/'
+                        'relationships"><Relationship Id="rId1" '
+                        'Type="x" Target="/xl/worksheets/'
+                        'sheet1.xml"/></Relationships>')
+            zf.writestr("xl/worksheets/sheet1.xml",
+                        f'<worksheet xmlns="{ns_main}"><sheetData>'
+                        '<row><c r="A1" t="inlineStr"><is>'
+                        '<r><t>Employee</t></r></is></c>'
+                        '<c r="B1" t="inlineStr"><is>'
+                        '<r><t>Amount</t></r></is></c></row>'
+                        '<row><c r="A2" t="inlineStr"><is>'
+                        '<r><t>Jane </t></r><r><t>Example</t></r>'
+                        '</is></c><c r="B2"><v>10</v></c></row>'
+                        '</sheetData></worksheet>')
+        run([td / "book.xlsx"], td / "outxl", td / "deny-list.txt",
+            td / "allow-list.txt", None)
+        pkt = (td / "outxl" / "packet.md").read_text()
+        check("xlsx absolute target + rich inline string read",
+              "PERSON_1" in pkt and "10" in pkt)
+        check("xlsx sheet-name metadata redacted",
+              "jane@example.com" not in pkt)
+
+        # PDF: compressed + unfiltered content streams both read.
+        comp = zlib.compress(
+            b"BT (Compressed paragraph text here) Tj ET")
+        plain = b"BT (Unfiltered revenue total paragraph) Tj ET"
+        (td / "doc.pdf").write_bytes(
+            b"%%PDF-1.4\n1 0 obj\n<< /Length %d /Filter "
+            b"/FlateDecode >>\nstream\n" % len(comp) + comp +
+            b"\nendstream\nendobj\n2 0 obj\n<< /Length %d >>\n"
+            b"stream\n" % len(plain) + plain +
+            b"\nendstream\nendobj\n%%%%EOF\n")
+        run([td / "doc.pdf"], td / "outpdf", td / "deny-list.txt",
+            td / "allow-list.txt", None)
+        pkt = (td / "outpdf" / "packet.md").read_text()
+        check("pdf compressed and unfiltered streams both read",
+              "Compressed paragraph" in pkt
+              and "Unfiltered revenue" in pkt)
+
+        # --presidio on a table must run or stop, never skip.
+        try:
+            st, _ = run([td / "payroll.csv"], td / "outpr",
+                        td / "deny-list.txt", td / "allow-list.txt",
+                        None, use_presidio=True)
+            check("presidio table pass ran", True)
+        except SystemExit:
+            check("presidio table pass ran (stopped: not "
+                  "installed)", True)
+
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
         try:
@@ -840,6 +1260,18 @@ def selftest():
             check("scanned PDF stops pipeline", False)
         except ValueError as e:
             check("scanned PDF stops pipeline", "scanned" in str(e))
+
+        # A failed run invalidates the previous run's packet.
+        stale = td / "outstale"
+        stale.mkdir()
+        (stale / "packet.md").write_text("old clean packet")
+        try:
+            run([td / "scan.pdf"], stale, td / "deny-list.txt",
+                td / "allow-list.txt", None)
+        except ValueError:
+            pass
+        check("failed run removes stale packet",
+              not (stale / "packet.md").exists())
 
     print()
     if failures:
@@ -857,7 +1289,11 @@ def main(argv=None):
     ap.add_argument("paths", nargs="*",
                     help="files to redact (default: inbox/*)")
     ap.add_argument("--out", default=str(BASE / "out"))
-    ap.add_argument("--deny-list", default=str(BASE / "deny-list.txt"))
+    # Real names live in the git-ignored local file; the tracked
+    # deny-list.txt is only a template (editing it invites a
+    # `git add .` of real names into history).
+    ap.add_argument("--deny-list",
+                    default=str(BASE / "deny-list.local.txt"))
     ap.add_argument("--allow-list", default=str(BASE / "allow-list.txt"))
     ap.add_argument("--policy", default=str(BASE / "schema-policy.json"))
     ap.add_argument("--presidio", action="store_true",

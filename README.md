@@ -30,8 +30,12 @@ cd pareto-redactkit
 python3 redact.py selftest   # seeded verification, run first
 ```
 
-1. Put known names in `deny-list.txt` (employees, board, businesses
-   and their variants). This list stays local — never share it.
+1. Copy the template to the git-ignored local file and put known
+   names there (employees, board, businesses and their variants):
+   `cp deny-list.txt deny-list.local.txt`, then edit
+   `deny-list.local.txt`. Never put real names in the tracked
+   `deny-list.txt` — a routine `git add .` would commit them. The
+   tool refuses to run if the deny-list file is missing.
 2. Drop exports in `inbox/` (CSV/XLSX/TXT/MD, text-layer PDF), or
    pass paths: `python3 redact.py path/to/export.csv`
 3. Read `out/report.md`, then `out/packet.md` — the exact bytes that

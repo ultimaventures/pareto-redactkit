@@ -1,10 +1,57 @@
 {
   "_comment": "Column rules for CSV/XLSX. Drop wins, then keep, then placeholder. Edit patterns to match your exports; defaults in redact.py apply to any key omitted.",
-  "drop_column_patterns": ["\\bssn\\b", "social security", "\\beitin\\b", "\\bein\\b", "tax id", "routing", "bank account", "account\\s*(#|no\\.?|number|num)", "\\bacct\\s*(#|no\\.?|number)", "card\\s*(#|no\\.?|number)", "credit card"],
+  "drop_column_patterns": [
+    "\\bssn\\b",
+    "social security",
+    "\\bitin\\b",
+    "\\bein\\b",
+    "tax id",
+    "routing",
+    "bank account",
+    "account\\s*(#|no\\.?|number|num)",
+    "\\bacct\\s*(#|no\\.?|number)",
+    "card\\s*(#|no\\.?|number)",
+    "credit card"
+  ],
   "placeholder_columns": {
-    "PERSON": ["\\bemployee\\b", "\\bstaff\\b", "\\bworker\\b"],
-    "BUSINESS": ["\\bvendor\\b", "\\bsupplier\\b", "\\bpayee\\b"],
-    "ENTITY": ["\\bcustomer\\b", "\\bguest\\b", "\\bclient\\b", "\\bname\\b"]
+    "PERSON": [
+      "\\bemployee\\b",
+      "\\bstaff\\b",
+      "\\bworker\\b"
+    ],
+    "BUSINESS": [
+      "\\bvendor\\b",
+      "\\bsupplier\\b",
+      "\\bpayee\\b"
+    ],
+    "ENTITY": [
+      "\\bcustomer\\b",
+      "\\bguest\\b",
+      "\\bclient\\b",
+      "\\bname\\b"
+    ],
+    "PHONE": [
+      "\\bphone\\b",
+      "\\btelephone\\b",
+      "\\bmobile\\b",
+      "\\bcell\\b"
+    ],
+    "EMAIL": [
+      "\\bemail\\b",
+      "e-mail"
+    ]
   },
-  "keep_column_patterns": ["^account$", "account name", "\\bamount\\b", "\\bdate\\b", "\\bbalance\\b", "\\bdebit\\b", "\\bcredit\\b", "\\bmemo\\b", "\\bdescription\\b", "\\bcategory\\b", "\\bclass\\b"]
+  "keep_column_patterns": [
+    "^account$",
+    "account name",
+    "\\bamount\\b",
+    "\\bdate\\b",
+    "\\bbalance\\b",
+    "\\bdebit\\b",
+    "\\bcredit\\b",
+    "\\bmemo\\b",
+    "\\bdescription\\b",
+    "\\bcategory\\b",
+    "\\bclass\\b"
+  ]
 }

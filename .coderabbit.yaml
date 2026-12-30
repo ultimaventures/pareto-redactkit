@@ -13,9 +13,17 @@
 # uses open-source code to train its systems.
 language: "en-US"
 reviews:
+  # Keep the high-level summary in the walkthrough comment.
+  # Without this, CodeRabbit's default writes the summary into
+  # the PR description — a write, which comments-only forbids.
+  high_level_summary_in_walkthrough: true
   auto_review:
     enabled: true
     drafts: false
+    # First review only: fix pushes do not retrigger (and do not
+    # spend review quota). Request a re-review manually with
+    # "@coderabbitai review" after substantial fixes.
+    auto_incremental_review: false
   # Advisory only. auto_approvals (the current name for the
   # request-changes workflow) stays off, so CodeRabbit never
   # approves a PR or requests changes on its own; the labels and
@@ -45,4 +53,12 @@ knowledge_base:
   # Learnings after the next merge to the default branch (per
   # the schema's own description of this setting). The checklist
   # (CODERABBIT-SETUP.md) has the matching dashboard step.
+  #
+  # Honesty note: the schema marks this setting existing-only —
+  # "new opt-outs are no longer accepted" for new Cloud
+  # installations. Keeping the key preserves an opt-out that
+  # already exists; it cannot create one where none exists.
+  # Never remove it without checking the dashboard first: for a
+  # repo whose opt-out is live, deleting the key is what would
+  # turn Learnings storage back on.
   opt_out: true

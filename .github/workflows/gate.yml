@@ -42,6 +42,13 @@ jobs:
     # never feeds the verification stamp, and where the token
     # cannot write (a fork PR, a read-only token) it skips with a
     # note instead of failing anything.
+    # Skip fork PRs at the job level: the checkout below names a
+    # branch that may not exist in this repository, so a step-level
+    # fork check would never get to run. Same-repository PRs and
+    # pushes to main keep the refresh.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.fork == false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

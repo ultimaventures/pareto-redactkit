@@ -29,12 +29,20 @@ Read this section first. It is the part most setup guides put last.
 - **"Learnings" are stored by default.** CodeRabbit turns review
   interactions into stored embeddings it calls Learnings, and
   keeps them unless you opt out. The `.coderabbit.yaml` seeded
-  with this checklist already opts this repository out
-  (`knowledge_base.opt_out: true` — on GitHub that also erases
-  this repo's stored Learnings after the next merge to the
-  default branch). Step 5 below double-checks it in the
-  dashboard, because an organization-level setting can override
-  a repository file.
+  with this checklist carries `knowledge_base.opt_out: true` —
+  but read the limit plainly: CodeRabbit's schema marks that
+  setting existing-only ("new opt-outs are no longer accepted"
+  for new Cloud installations). The key preserves an opt-out
+  that already exists (and on GitHub erases this repo's stored
+  Learnings after the next merge to the default branch); it
+  cannot create a new one, and neither can the dashboard. If
+  no-Learnings storage is a prerequisite for you, confirm an
+  existing opt-out in the dashboard before installing — do not
+  install on the assumption this file creates one. Never remove
+  the key without checking first: for a repo whose opt-out is
+  live, deleting it is what would turn storage back on. Step 5
+  below is the dashboard check, because an organization-level
+  setting can override a repository file.
 - **Private code is different, but not free of retention.** Per
   the same privacy policy, code from private repositories is not
   used for training. The Learnings storage above still applies on
@@ -76,11 +84,18 @@ control is the alternative shape; CodeRabbit is the hosted one.
    choose *Only select repositories* and pick just the public
    repositories you want reviewed. This selection is the real
    scope control — see the section above.
-3. **Commit `.coderabbit.yaml`.** CodeRabbit reads its config
-   from the repository's default branch. The file seeded next
-   to this checklist is comments-only and already opts out of
-   Learnings storage; commit it as-is, or edit it knowing that
-   turning any finishing touch back on lets CodeRabbit write.
+3. **Commit `.coderabbit.yaml`.** Which copy CodeRabbit reads
+   depends on its configuration-source setting: under the
+   default, a trusted same-repository PR is reviewed with the
+   config on its own branch, while a fork PR uses the base
+   commit's config. So a config change in a same-repository PR
+   takes effect for that PR's own review, before it merges —
+   and if a review behaves unexpectedly, check the active
+   configuration source in the CodeRabbit dashboard rather
+   than assuming the default branch's file governed. The file
+   seeded next to this checklist is comments-only; commit it
+   as-is, or edit it knowing that turning any finishing touch
+   back on lets CodeRabbit write.
 4. **Open a test pull request.** Expect a walkthrough comment
    and inline review comments. Expect *no* commits from
    CodeRabbit, *no* approval or request-changes review from
@@ -92,9 +107,10 @@ control is the alternative shape; CodeRabbit is the hosted one.
    dashboard (https://app.coderabbit.ai), open this
    repository's settings and the Learnings page, and confirm
    learnings are off for this repo. Stored learnings can also
-   be deleted from that page. The config file's opt-out is the
-   primary switch; this step exists because the dashboard is
-   where an override would show.
+   be deleted from that page. The dashboard cannot create a
+   new opt-out (see the terms section) — this step verifies
+   whether one exists and whether an organization-level
+   override is in play.
 6. **Leave the `CodeRabbit` check advisory.** CodeRabbit posts
    a check/status on each PR. Do not add it to the ruleset's
    required status checks unless you deliberately decide to
@@ -112,10 +128,11 @@ differences:
 2. **Training:** per CodeRabbit's privacy policy, private-repo
    code is not used to train its systems. That promise is the
    main thing the paid tier buys on the privacy side.
-3. **Learnings still apply.** The opt-out in the seeded
+3. **Learnings still apply.** The opt-out key in the seeded
    `.coderabbit.yaml` and step 5 of the public setup matter at
    least as much here: paid or not, Learnings are stored by
-   default unless opted out.
+   default, and the existing-only limit on new opt-outs
+   (terms section above) applies on paid plans too.
 4. **Same comments-only config, same ruleset advice.** The
    paid plan unlocks the writing features (fix CI, conflict
    resolution); the seeded config keeps them off. Turn one on
