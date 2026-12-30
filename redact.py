@@ -245,16 +245,22 @@ def _digits(s):
 
 
 # Separator class for identifier shapes: ASCII hyphen, dot, space,
-# non-breaking spaces, and the Unicode hyphens/dashes word
-# processors substitute in. A dotted EIN-shaped decimal masks too:
-# over-redacting a decimal is the safe side of that ambiguity.
-SEP = r"[-. \u00a0\u202f\u2010-\u2015\u2212]"
+# tab, underscore (filenames: employee_123_45_6789.txt,
+# 4111_1111_1111_1111), non-breaking spaces, and the Unicode
+# hyphens/dashes word processors substitute in. A dotted
+# EIN-shaped decimal masks too: over-redacting a decimal is the
+# safe side of that ambiguity.
+SEP = r"[-._ \t\u00a0\u202f\u2010-\u2015\u2212]"
+_DASH = r"[-\u2010-\u2015\u2212]"
 # A separator RUN at a group boundary: "123 - 45 - 6789",
 # "123--45--6789", and "4111 - 1111 - ..." are the same
 # identifiers typed with spaces around (or repeated) dashes;
 # a single-character SEP let all of them through clean, and
-# near-miss/lint shared the blind spot.
-SEPR = rf"(?:{SEP})+"
+# near-miss/lint shared the blind spot. A line wrap counts only
+# when a dash carries it ("123-45-\n6789"): a bare newline
+# between digit groups joins unrelated records, so it is not a
+# separator on its own.
+SEPR = rf"(?:{SEP}*{_DASH}{SEP}*(?:\r?\n|\r)[ \t]*|(?:{SEP})+)"
 # Identifier boundaries that accept underscore delimiters:
 # \b fails next to "_" (a word character), so a filename like
 # employee_123-45-6789.txt kept its SSN in the packet's source
@@ -317,9 +323,9 @@ RECOGNIZERS = [
 # and never starts with a whole date standing alone, though a
 # date-shaped prefix with more digits after it is an identifier,
 # not a date, and masks whole.
-ACCOUNT_SEP = (r"(?:[ \u00a0\u202f]*"
-               r"(?:[-\u2010-\u2015\u2212][ \u00a0\u202f]*)+"
-               r"|[ \u00a0\u202f]+|\.+)")
+ACCOUNT_SEP = (r"(?:[ \t\u00a0\u202f]*"
+               r"(?:[-\u2010-\u2015\u2212][ \t\u00a0\u202f]*)+"
+               r"|[ \t\u00a0\u202f]+|\.+|_+)")
 # Plausible years only (1800-2199): a following 1899-12-01 or
 # 2100-12-01 is still a whole date to keep, not account digits
 # to swallow, but "1234-12-11" and "12-11-3456" are grouped
@@ -349,19 +355,222 @@ _DATE_END = r"(?!\d|" + ACCOUNT_SEP + r"\d)"
 # short of eight digits and letting the account through.
 ACCOUNT_RUN = (r"(?<!\d)(?!" + _DATE_CORE + _DATE_END + r")"
                r"\d(?:(?:" + ACCOUNT_SEP +
-               r"(?!(?<=[ \u00a0\u202f])" + _DATE_CORE +
+               r"(?!(?<=[ \t\u00a0\u202f])" + _DATE_CORE +
                _DATE_END + r"))?\d){7,}")
 ACCOUNT_RUN_RE = re.compile(ACCOUNT_RUN)
 # Underscore-delimited labels count too ("bank_account_9876..."):
 # LB accepts the "_" before the label and [\s_]* the one after it.
 BANK_ACCOUNT_RE = re.compile(
-    r"(?i)" + LB + r"(?:account|acct|a/c)[\s_]*"
+    r"(?i)" + LB + r"(?:bank[\s_-]*)?(?:account|acct|a/c)[\s_]*"
     r"(?:#|no\.?|number|num)?[\s_]*"
     r"(?:is(?![0-9A-Za-z])|=)?[\s_]*[:#]?[\s_]*"
     r"(" + ACCOUNT_RUN + r")")
 
 DATE_SHAPE_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}$|^\d{1,2}/\d{1,2}/\d{2,4}$|^\d{1,2}-\d{1,2}-\d{4}$")
+
+# Name boundaries for deny-list / vault matching, shared by
+# substitution and egress lint so the two cannot drift apart:
+# Unicode-aware (deny "Ana" must not carve up the distinct name
+# "Anaïs"), with underscore exempted so underscore-delimited
+# source text ("_Ana_", "file_Ana_backup") still matches.
+NAME_LB = r"(?<![^\W_])"
+NAME_RB = r"(?![^\W_])"
+
+
+def _literal_pattern(value):
+    """Regex for a listed name/original. A whitespace run inside
+    the listed value matches any whitespace run in the text —
+    "Jane Example" also matches "Jane  Example", "Jane\tExample",
+    and a line-wrapped "Jane\nExample" — in substitution and in
+    lint alike."""
+    tokens = value.split()
+    if not tokens:
+        return re.escape(value)
+    return r"\s+".join(re.escape(tok) for tok in tokens)
+
+
+def _name_pattern(value, possessive=False):
+    return (NAME_LB + _literal_pattern(value)
+            + (r"(?P<poss>'s)?" if possessive else "") + NAME_RB)
+
+
+def _protected_spans(text, state):
+    """Spans of generated placeholders and mask tokens in text.
+    Deny/vault matching must not match inside its own output:
+    original "1" sits inside PERSON_1 and deny entry "Person"
+    inside PERSON_1, and either match once blocked a clean
+    packet. Source text keeps underscore-delimited matching;
+    only the generated tokens are protected."""
+    spans = [m.span() for m in re.finditer(r"\[[A-Z_]+-REMOVED\]",
+                                           text)]
+    placeholders = set(state.vault) | set(state.placeholder_for.values())
+    for ph in placeholders:
+        start = text.find(ph)
+        while start != -1:
+            spans.append((start, start + len(ph)))
+            start = text.find(ph, start + 1)
+    return spans
+
+
+def _overlaps_protected(start, end, spans):
+    return any(start < pe and ps < end for ps, pe in spans)
+
+
+# Explicit identifier labels attached to their values:
+# "SSN123-45-6789", "ITIN912701234", "EIN12-3456789",
+# "card4111111111111111". LB rejected a digit right after a
+# label, so these reached the packet raw and near-miss/lint
+# shared the blind spot. A known label supplies the boundary
+# the digit run lacks — the label itself must start at a name
+# boundary (underscore-delimited filenames count) and the value
+# must end at RB, so an arbitrary longer alphanumeric reference
+# containing digits ("REFABC123456789XYZ", "XSSN123-45-6789")
+# never partially matches. The gap/suffix allowance
+# ("SSN number: 123...", "cardno4111...") makes attached forms
+# get exactly the treatment spaced forms already had: separated
+# shapes classify by shape whatever the label, compact shapes
+# keep their context requirement with the label as context.
+# Invalid label-attached shapes are near-misses, mirroring the
+# spaced tiers. One matcher feeds recognition, exact spans,
+# near-miss, placeholder-column checks, and egress lint.
+_ID_LABELS = {
+    "ssn": (r"(?:ssns?|itins?|tins?|social[\s_-]?security"
+            r"|tax[\s_-]?(?:id|identification)"
+            r"|taxpayer[\s_-]?(?:id|identification)"
+            r"|federal[\s_-]?(?:tax[\s_-]?)?id)"),
+    "ein": r"(?:eins?|employer[\s_-]?(?:id|identification))",
+    "card": (r"(?:credit[\s_-]?card|cards?|visa|mastercard|amex"
+             r"|american[\s_-]?express)"),
+    "routing": r"(?:routing|aba)",
+    "phone": r"(?:phone|telephone|tel|mobile|call)",
+}
+_LABEL_GAP = r"[\s_:#-]*"
+_LABEL_SUFFIX = r"(?:number|num|no\.?)?"
+
+
+def _cls_tax_separated(m, label):
+    if ssn_valid(m.group("a"), m.group("b"), m.group("c")):
+        return ("SSN", True, None)
+    if itin_valid(m.group("a"), m.group("b"), m.group("c")):
+        return ("ITIN", True, None)
+    return ("SSN", False, "N2")
+
+
+def _cls_compact9(m, label):
+    d = m.group("v")
+    if label == "ein":
+        return ("EIN", True, None)
+    if label == "routing":
+        valid = aba_full_ok(d)
+        return ("ABA_ROUTING", valid, None if valid else "N2")
+    if label == "ssn":
+        if ssn_valid(d[:3], d[3:5], d[5:]):
+            return ("SSN", True, None)
+        if itin_valid(d[:3], d[3:5], d[5:]):
+            return ("ITIN", True, None)
+        return ("SSN", False, "N2")
+    # Card/phone label: a spaced compact 9-digit run masks only
+    # as an ABA routing number; keep that rule attached too.
+    if aba_full_ok(d):
+        return ("ABA_ROUTING", True, None)
+    return None
+
+
+def _cls_card(m, label):
+    valid = luhn_ok(_digits(m.group("v")))
+    return ("CREDIT_CARD", valid, None if valid else "N2")
+
+
+def _cls_phone_compact(m, label):
+    valid = m.group("a")[0] not in "01" and m.group("b")[0] not in "01"
+    return ("PHONE", valid, None if valid else "N2")
+
+
+def _near_miss(tier, cls):
+    return lambda m, label: (cls, False, tier)
+
+
+def _confusable(cls):
+    def classify(m, label):
+        span = m.group("v")
+        letters = sum(c.isalpha() for c in span)
+        digits = sum(c.isdigit() for c in span)
+        if letters == 1 and digits >= 6:
+            return (cls, False, "N1")
+        return None
+    return classify
+
+
+def _confusable_compact9(m, label):
+    span = m.group("v")
+    if sum(c.isalpha() for c in span) != 1:
+        return None
+    cls = {"ssn": "SSN", "ein": "EIN",
+           "routing": "ABA_ROUTING"}[label]
+    return (cls, False, "N1")
+
+
+# (labels allowed or None for any, value pattern, classifier)
+# Classifiers return (class, valid, near-miss tier) or None.
+_LABEL_SHAPES = [
+    (None, rf"(?P<v>(?P<a>\d{{3}}){SEPR}(?P<b>\d{{2}}){SEPR}"
+           rf"(?P<c>\d{{4}})){RB}", _cls_tax_separated),
+    (None, rf"(?P<v>\d{{2}}{SEPR}\d{{7}}){RB}",
+     lambda m, label: ("EIN", True, None)),
+    (None, rf"(?P<v>(?:\d{{4}}{SEPR}){{3}}\d{{4}}"
+           rf"|\d{{4}}{SEPR}\d{{6}}{SEPR}\d{{4,5}}){RB}", _cls_card),
+    (None, rf"(?P<v>\d{{13,19}}){RB}", _cls_card),
+    (None, rf"(?P<v>(?:\+?1{SEPR})?\d{{3}}{SEPR}\d{{3}}{SEPR}"
+           rf"\d{{4}}){RB}",
+     lambda m, label: ("PHONE", True, None)),
+    (None, rf"(?P<v>\d{{9}}){RB}", _cls_compact9),
+    ({"phone"}, rf"(?P<v>1?(?P<a>\d{{3}})(?P<b>\d{{3}})\d{{4}}){RB}",
+     _cls_phone_compact),
+    ({"routing"}, rf"(?P<v>\d{{8}}|\d{{10}}){RB}",
+     _near_miss("N3", "ABA_ROUTING")),
+    (None, rf"(?P<v>\d{{3}}{SEPR}\d{{2}}{SEPR}"
+           rf"(?:\d{{3}}|\d{{5}})){RB}", _near_miss("N3", "SSN")),
+    (None, rf"(?P<v>\d{{3}}{SEPR}\d{{3}}{SEPR}\d{{3}}){RB}",
+     _near_miss("N3", "PHONE")),
+    (None, rf"(?P<v>[0-9A-Za-z]{{3}}{SEPR}[0-9A-Za-z]{{2}}{SEPR}"
+           rf"[0-9A-Za-z]{{4}}){RB}", _confusable("SSN")),
+    (None, rf"(?P<v>[0-9A-Za-z]{{2}}{SEPR}[0-9A-Za-z]{{7}}){RB}",
+     _confusable("EIN")),
+    (None, rf"(?P<v>(?:[0-9A-Za-z]{{4}}{SEPR}){{3}}[0-9A-Za-z]{{4}}"
+           rf"|[0-9A-Za-z]{{4}}{SEPR}[0-9A-Za-z]{{6}}{SEPR}"
+           rf"[0-9A-Za-z]{{4,5}}){RB}", _confusable("CREDIT_CARD")),
+    (None, rf"(?P<v>[0-9A-Za-z]{{3}}{SEPR}[0-9A-Za-z]{{3}}{SEPR}"
+           rf"[0-9A-Za-z]{{4}}){RB}", _confusable("PHONE")),
+    ({"ssn", "ein", "routing"}, rf"(?P<v>[0-9A-Za-z]{{9}}){RB}",
+     _confusable_compact9),
+    (None, rf"(?P<v>[0-9A-Za-z]{{13,19}}){RB}",
+     _confusable("CREDIT_CARD")),
+    ({"phone"}, rf"(?P<v>1?[0-9A-Za-z]{{10}}){RB}",
+     _confusable("PHONE")),
+]
+
+_LABEL_VALUE_RES = []
+for _label_kind, _label in _ID_LABELS.items():
+    for _labels, _value, _classify in _LABEL_SHAPES:
+        if _labels is None or _label_kind in _labels:
+            _LABEL_VALUE_RES.append((
+                _label_kind,
+                re.compile(NAME_LB + _label + _LABEL_GAP
+                           + _LABEL_SUFFIX + _LABEL_GAP + _value,
+                           re.I),
+                _classify))
+
+
+def label_attached_matches(text):
+    """Yield (class, valid, tier, value_start, value_end) for
+    every known-label identifier value in text."""
+    for label_kind, rx, classify in _LABEL_VALUE_RES:
+        for m in rx.finditer(text):
+            result = classify(m, label_kind)
+            if result is not None:
+                cls, valid, tier = result
+                yield cls, valid, tier, m.start("v"), m.end("v")
 
 
 def redact_text(text, state, source):
@@ -409,6 +618,21 @@ def redact_text(text, state, source):
         candidates.append((m.start(), 2, m.end(), "PHONE",
                            lambda v=m.group():
                            state.placeholder("PHONE", v)))
+    # Label-attached values ("SSN123-45-6789") mask/placeholder
+    # like their spaced forms; invalid ones are near-misses.
+    for cls, valid, _tier, start, end in label_attached_matches(text):
+        if not valid:
+            continue
+        value = text[start:end]
+        if cls == "PHONE":
+            if value in state.allow:
+                continue
+            candidates.append((start, 2, end, cls,
+                               lambda v=value:
+                               state.placeholder("PHONE", v)))
+        else:
+            candidates.append((start, 1, end, cls,
+                               lambda c=cls: f"[{c}-REMOVED]"))
     candidates.sort(key=lambda c: (c[0], c[1]))
     out, pos = [], 0
     for start, _prio, end, cls, replacement in candidates:
@@ -436,15 +660,22 @@ def redact_text(text, state, source):
             return state.placeholder(action, m.group())
         text = rx.sub(sub, text)
 
-    # Deny-list: known names -> consistent placeholders.
+    # Deny-list: known names -> consistent placeholders. One
+    # boundary/whitespace rule (_name_pattern), shared with
+    # egress lint; generated placeholders and mask tokens are
+    # protected so a variant never matches inside its own output.
     for kind, canonical, variants in state.deny:
         for variant in sorted(variants, key=len, reverse=True):
             if variant in state.allow:
                 continue
-            rx = re.compile(r"(?<![0-9A-Za-z])" + re.escape(variant) +
-                            r"(?P<poss>'s)?(?![0-9A-Za-z])", re.I)
+            rx = re.compile(_name_pattern(variant, possessive=True),
+                            re.I)
+            protected = _protected_spans(text, state)
 
-            def deny_sub(m, kind=kind, canonical=canonical):
+            def deny_sub(m, kind=kind, canonical=canonical,
+                         protected=protected):
+                if _overlaps_protected(m.start(), m.end(), protected):
+                    return m.group()
                 state.bump(kind)
                 ph = state.placeholder(kind, m.group().rstrip("'s")
                                        if m.group().endswith("'s")
@@ -498,6 +729,9 @@ def exact_spans(text):
                 m.group(1)[0] not in "01" and \
                 m.group(2)[0] not in "01":
             spans.append((m.start(), m.end()))
+    spans += [(start, end)
+              for _cls, valid, _tier, start, end
+              in label_attached_matches(text) if valid]
     return spans
 
 
@@ -509,18 +743,19 @@ def collect_near_misses(text, state, source):
     def overlaps(s, e):
         return any(s < te and ts < e for ts, te in taken)
 
-    def add(tier, kind, m):
-        span = m.group()
+    def add(tier, kind, m=None, span=None, start=None, end=None):
+        if m is not None:
+            span, start, end = m.group(), m.start(), m.end()
         if span in state.allow or DATE_SHAPE_RE.match(span):
             return
-        if overlaps(m.start(), m.end()):
+        if overlaps(start, end):
             return
         if any(nm["span"] == span and nm["source"] == source
                for nm in state.near_misses):
             return
         state.near_misses.append({
             "tier": tier, "kind": kind, "span": span, "source": source,
-            "context": _snippet(text, m.start(), m.end())})
+            "context": _snippet(text, start, end)})
 
     # N1: separator-shaped, exactly one confusable/letter position.
     n1_patterns = [
@@ -594,6 +829,13 @@ def collect_near_misses(text, state, source):
         if _context(text, m.start(), m.end(), "ABA_ROUTING"):
             add("N3", "ABA_ROUTING", m)
 
+    # Label-attached invalid shapes ("SSN666-45-6789",
+    # "card4111111111111112") flag at the same tiers as their
+    # spaced forms; add() dedupes the spaced duplicates.
+    for cls, valid, tier, start, end in label_attached_matches(text):
+        if not valid:
+            add(tier, cls, span=text[start:end], start=start, end=end)
+
 
 # ---------------------------------------------------------------- parsers
 
@@ -651,15 +893,24 @@ def never_egress_cls(value):
                 return "SSN"
             if itin_valid(d[:3], d[3:5], d[5:]):
                 return "ITIN"
+    # Label-attached form anywhere in the cell ("SSN123-45-6789"):
+    # same no-vault-entry rule.
+    for cls, valid, _tier, _start, _end in \
+            label_attached_matches(value):
+        if valid and cls != "PHONE":
+            return cls
     return None
 
 
 def resolve_deny(value, state):
     """(kind, canonical) if value is a deny-list variant, so a table
     alias and the prose full name share one placeholder."""
-    v = value.strip().lower()
+    # Whitespace runs normalize away, matching the deny regex:
+    # a "Jane  Example" / line-wrapped cell is the listed name.
+    v = " ".join(value.split()).lower()
     for kind, canonical, variants in state.deny:
-        if any(v == var.strip().lower() for var in variants):
+        if any(v == " ".join(var.split()).lower()
+               for var in variants):
             return kind, canonical
     return None
 
@@ -798,14 +1049,49 @@ def process_table(rows, state, source, use_presidio=False):
                         for m in ACCOUNT_RUN_RE.finditer(
                             later[i] or ""))
                 for later in body[idx - 1:] for i in drop_cols))
-        # Account-shaped data under a displaced drop header is
-        # evidence enough on its own — a title row whose own
-        # cells happen to match policy words ("Amount,Date,
-        # Total") must not outvote it. The label-like path
+        # Account-shaped data under a candidate drop header is
+        # not evidence enough on its own: a valid ledger
+        # ("Description,Type,Value" over "Bank Account,Debit,10"
+        # over "98765432,Debit,20") has two header labels in its
+        # first data row and a numeric description later, and
+        # once stopped as a suspected title row. Require
+        # independent evidence that row 1 is a title, not the
+        # header: a blank/unclassified row-1 cell over the
+        # candidate, or candidate cells that do not fit row 1's
+        # typed headers — a title row whose cells match policy
+        # words ("Amount,Date,Total" over "Payee,Bank Acct,1")
+        # puts text under Amount/Date, while the ledger row
+        # fits Description/Type/Value. The label-like path
         # still needs a blank or a signal lead, so a real
         # header over ordinary data rows does not stop.
+        def _typed_mismatch(i, cell):
+            if i >= len(header) or not cell:
+                return False
+            h = normalize_header(header[i])
+            if re.search(r"\b(amount|balance|debit|credit|total|"
+                         r"value|price|cost|quantity|qty|count|"
+                         r"rate)\b", h):
+                return not re.fullmatch(
+                    r"[$€£]?\(?-?[\d,]+(?:\.\d+)?%?\)?", cell)
+            if re.search(r"\bdate\b", h):
+                return not (
+                    DATE_SHAPE_RE.match(cell)
+                    or re.fullmatch(r"(?:19|20)\d{2}", cell)
+                    or re.search(r"\b(jan|feb|mar|apr|may|jun|jul|"
+                                 r"aug|sep|oct|nov|dec)", cell,
+                                 re.I))
+            return False
+
+        title_evidence = (
+            unclassified_drop_header
+            or any(i < len(header)
+                   and not (header[i] or "").strip()
+                   and (c or "").strip()
+                   for i, c in enumerate(row))
+            or any(_typed_mismatch(i, (c or "").strip())
+                   for i, c in enumerate(row)))
         if (drops - head_drops and signals >= 2
-                and (account_under_drop
+                and ((account_under_drop and title_evidence)
                      or (label_like
                          and (header_has_blank
                               or signals > head_signals)))):
@@ -1263,6 +1549,18 @@ def egress_lint(packet, state):
     for m in BANK_ACCOUNT_RE.finditer(packet):
         if len(_digits(m.group(1))) >= 8:
             problems.append("never-egress BANK_ACCOUNT still in packet")
+    # Label-attached values ("SSN123-45-6789") block like their
+    # spaced forms; invalid ones block via the near-miss probe
+    # below.
+    for cls, valid, _tier, start, end in \
+            label_attached_matches(packet):
+        if not valid:
+            continue
+        if cls == "PHONE":
+            if packet[start:end] not in state.allow:
+                problems.append("unredacted PHONE still in packet")
+        else:
+            problems.append(f"never-egress {cls} still in packet")
     # Markdown tables in the packet: an account-number-shaped
     # cell under an Account/Account Name header is a bank
     # account number even though no label sits next to it in
@@ -1304,18 +1602,28 @@ def egress_lint(packet, state):
                     "never-egress BANK_ACCOUNT still in packet "
                     "(Account column)")
                 break
+    # Deny/vault re-scan uses the substitution rule exactly
+    # (Unicode boundary, underscore exempt, whitespace runs
+    # flexible) and ignores matches inside generated
+    # placeholders/mask tokens — original "1" inside PERSON_1
+    # is the placeholder working, not a leak.
+    protected = _protected_spans(packet, state)
+
+    def unprotected_match(value):
+        return any(not _overlaps_protected(m.start(), m.end(),
+                                           protected)
+                   for m in re.finditer(_name_pattern(value),
+                                        packet, re.I))
+
     for kind, canonical, variants in state.deny:
         for variant in variants:
             if variant in state.allow:
                 continue
-            if re.search(r"(?<![0-9A-Za-z])" + re.escape(variant)
-                         + r"(?![0-9A-Za-z])", packet, re.I):
+            if unprotected_match(variant):
                 problems.append(f"deny-list value still in packet: "
                                 f"{variant!r}")
     for ph, original in state.vault.items():
-        if original and re.search(
-                r"(?<![0-9A-Za-z])" + re.escape(original)
-                + r"(?![0-9A-Za-z])", packet, re.I):
+        if original and unprotected_match(original):
             problems.append(f"vault value still in packet ({ph})")
     # Accumulated unresolved near-misses block even when the
     # flagged value was removed from the packet (placeholder
@@ -1423,24 +1731,37 @@ def build_report(state, sources, problems):
     return "\n".join(lines)
 
 
-def run(paths, out_dir, deny_path, allow_path, policy_path,
-        use_presidio=False):
-    # Reject input/output collisions before deleting anything:
-    # `redact.py packet.md --out .` must not unlink its source.
+ARTIFACT_NAMES = ("packet.md", "report.md", "vault.json")
+
+
+def _invalidate_artifacts(paths, out_dir):
+    """Remove a prior run's artifacts, collision-safely: reject
+    an existing input that is also an output artifact before
+    deleting anything (`redact.py packet.md --out .` must not
+    unlink its source), and unlink only the three artifact
+    names — never unrelated files in the output directory. A
+    missing input that merely names an artifact path is not a
+    source to protect, so stale artifacts still invalidate."""
     artifacts = {(out_dir / name).resolve()
-                 for name in ("packet.md", "report.md", "vault.json")}
+                 for name in ARTIFACT_NAMES}
     for path in paths:
-        if Path(path).resolve() in artifacts:
+        if Path(path).exists() and Path(path).resolve() in artifacts:
             raise ValueError(
                 f"{Path(path).name}: input is also an output "
                 f"artifact in {out_dir} — refusing to overwrite "
                 "the source; choose a different --out directory")
+    if out_dir.is_dir():
+        for name in ARTIFACT_NAMES:
+            (out_dir / name).unlink(missing_ok=True)
+
+
+def run(paths, out_dir, deny_path, allow_path, policy_path,
+        use_presidio=False):
     # Invalidate any prior run's artifacts before loading config:
     # a failed run (missing deny-list included) must not leave a
     # stale clean packet/report/vault looking current.
+    _invalidate_artifacts(paths, out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("packet.md", "report.md", "vault.json"):
-        (out_dir / name).unlink(missing_ok=True)
     state = State(load_deny(deny_path), load_allow(allow_path),
                   load_policy(policy_path))
     sections = []
@@ -2494,6 +2815,187 @@ def selftest():
               and bool(egress_lint(
                   "employee_123-45-6789.txt\n", probe)))
 
+        # --- Re-review of a686bc7: one seeded check per finding ---
+        # 1. Explicit labels attached to values mask like spaced
+        # forms; a longer alphanumeric reference containing
+        # digits does not partially match. Invalid attached
+        # forms block as near-misses, lint flags the raw form,
+        # and a placeholder cell never vaults the raw value.
+        (td / "attached.txt").write_text(
+            "SSN123-45-6789 SSN123456789 ITIN912701234 "
+            "EIN12-3456789 card4111111111111111 "
+            "REFABC123456789XYZ\n", encoding="utf-8")
+        (td / "attached.csv").write_text(
+            "Employee,Amount\nSSN123-45-6789,10\n", encoding="utf-8")
+        st, probs = run([td / "attached.txt", td / "attached.csv"],
+                        td / "outattached", td / "deny-list.txt",
+                        td / "empty2.txt", None)
+        pkt = (td / "outattached" / "packet.md").read_text(
+            encoding="utf-8")
+        vlt = (td / "outattached" / "vault.json").read_text(
+            encoding="utf-8")
+        probe = State([], set(), DEFAULT_POLICY)
+        check("label-attached identifiers masked, reference kept",
+              all(v not in pkt for v in (
+                  "SSN123-45-6789", "SSN123456789", "ITIN912701234",
+                  "EIN12-3456789", "card4111111111111111"))
+              and "REFABC123456789XYZ" in pkt
+              and "123-45-6789" not in vlt and probs == []
+              and bool(egress_lint("SSN123-45-6789\n", probe)))
+        (td / "attachedbad.txt").write_text(
+            "SSN666-45-6789 card4111111111111112\n",
+            encoding="utf-8")
+        st, probs = run([td / "attachedbad.txt"],
+                        td / "outattachedbad", td / "deny-list.txt",
+                        td / "empty2.txt", None)
+        check("invalid label-attached identifiers block",
+              bool(probs)
+              and {nm["span"] for nm in st.near_misses}
+              == {"666-45-6789", "4111111111111112"})
+
+        # 2. Generated placeholders are protected from deny/vault
+        # matching: original "1" and deny entry "Person" both
+        # sit inside PERSON_1 without blocking the packet.
+        (td / "one.csv").write_text(
+            "Employee,Amount\n1,10\n", encoding="utf-8")
+        (td / "deny-person.txt").write_text(
+            "PERSON: Person\n", encoding="utf-8")
+        (td / "person.txt").write_text("Person here\n",
+                                       encoding="utf-8")
+        st, probs = run([td / "one.csv"], td / "outone",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outone" / "packet.md").read_text(
+            encoding="utf-8")
+        st2, probs2 = run([td / "person.txt"], td / "outperson",
+                          td / "deny-person.txt", td / "empty2.txt",
+                          None)
+        pkt2 = (td / "outperson" / "packet.md").read_text(
+            encoding="utf-8")
+        check("placeholder protected from deny/vault matching",
+              "PERSON_1" in pkt and probs == []
+              and "PERSON_1 here" in pkt2 and probs2 == [])
+
+        # 3. Unicode-aware name boundary: deny "Ana" leaves the
+        # distinct name "Anaïs" whole, still matches standalone
+        # and underscore-delimited "Ana".
+        (td / "deny-ana.txt").write_text("PERSON: Ana\n",
+                                         encoding="utf-8")
+        (td / "ana.txt").write_text(
+            "Anaïs met Ana and _Ana_.\n", encoding="utf-8")
+        st, probs = run([td / "ana.txt"], td / "outana",
+                        td / "deny-ana.txt", td / "empty2.txt", None)
+        pkt = (td / "outana" / "packet.md").read_text(
+            encoding="utf-8")
+        check("unicode name boundary, underscore still matches",
+              "Anaïs met PERSON_1 and _PERSON_1_." in pkt
+              and probs == [])
+
+        # 4. A whitespace run inside a listed name matches any
+        # whitespace run — newline, double space, tab — in
+        # substitution, table-alias resolution, and egress lint.
+        (td / "wrapped.txt").write_text(
+            "Jane\nExample and Jane  Example and "
+            "Jane\tExample approved.\n", encoding="utf-8")
+        (td / "wrapped.csv").write_text(
+            "Employee,Amount\nJane  Example,10\n",
+            encoding="utf-8")
+        st, probs = run([td / "wrapped.txt", td / "wrapped.csv"],
+                        td / "outwrapped", td / "deny-list.txt",
+                        td / "empty2.txt", None)
+        pkt = (td / "outwrapped" / "packet.md").read_text(
+            encoding="utf-8")
+        probe = State([("PERSON", "Jane Example",
+                        ["Jane Example"])], set(), DEFAULT_POLICY)
+        check("whitespace-run name matching in packet and lint",
+              "Example" not in pkt and "PERSON_2" not in pkt
+              and probs == []
+              and any("deny-list" in p for p in egress_lint(
+                  "Jane\nExample\n", probe)))
+
+        # 5. Underscore/tab separators and a dash-carried line
+        # wrap mask like hyphens, in prose, in a source
+        # filename, and in egress lint; the invalid form blocks.
+        (td / "employee_123_45_6789.txt").write_text(
+            "notes\n", encoding="utf-8")
+        (td / "seps2.txt").write_text(
+            "SSN 123\t45\t6789\nSSN 123-45-\n6789\n"
+            "EIN 12_3456789\nCard 4111_1111_1111_1111\n",
+            encoding="utf-8")
+        st, probs = run([td / "employee_123_45_6789.txt",
+                         td / "seps2.txt"], td / "outseps2",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outseps2" / "packet.md").read_text(
+            encoding="utf-8")
+        probe = State([], set(), DEFAULT_POLICY)
+        check("underscore/tab/line-wrap separators masked",
+              all(v not in pkt for v in (
+                  "123_45_6789", "123\t45\t6789", "123-45-",
+                  "12_3456789", "4111_1111"))
+              and probs == []
+              and bool(egress_lint(
+                  "employee_123_45_6789.txt\n", probe))
+              and bool(egress_lint("SSN 666_45_6789\n", probe)))
+
+        # 6. A valid ledger whose first data row carries two
+        # header labels and a later numeric description is data,
+        # not a displaced header; a policy-word title row whose
+        # candidate cells do not fit its typed headers still
+        # stops (displaced-header checks above unchanged).
+        (td / "ledger2.csv").write_text(
+            "Description,Type,Value\n"
+            "Bank Account,Debit,10\n"
+            "98765432,Debit,20\n", encoding="utf-8")
+        st, probs = run([td / "ledger2.csv"], td / "outledger2",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outledger2" / "packet.md").read_text(
+            encoding="utf-8")
+        (td / "titletyped.csv").write_text(
+            "Amount,Date,Total\nPayee,Bank Acct,1\n"
+            "Acme,987654321012,5\n", encoding="utf-8")
+        try:
+            run([td / "titletyped.csv"], td / "outtitletyped",
+                td / "deny-list.txt", td / "empty2.txt", None)
+            title_typed_stops = False
+        except ValueError as e:
+            title_typed_stops = "title row" in str(e)
+        check("valid ledger stays data, typed title row stops",
+              "Bank Account" in pkt and "98765432" in pkt
+              and probs == [] and title_typed_stops)
+
+        # 7. Missing-input CLI path invalidates stale artifacts
+        # collision-safely: unrelated files survive, and an
+        # existing input that is an artifact is not unlinked.
+        import contextlib
+        stale_cli = td / "outstalecli"
+        stale_cli.mkdir()
+        for name in ARTIFACT_NAMES:
+            (stale_cli / name).write_text("stale", encoding="utf-8")
+        (stale_cli / "keep.txt").write_text("keep",
+                                            encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = main([str(td / "missing.txt"), "--out",
+                       str(stale_cli), "--deny-list",
+                       str(td / "deny-list.txt"), "--allow-list",
+                       str(td / "empty2.txt")])
+        collide_cli = td / "outcollidecli"
+        collide_cli.mkdir()
+        (collide_cli / "packet.md").write_text(
+            "source document\n", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc2 = main([str(collide_cli / "packet.md"),
+                        str(td / "missing.txt"), "--out",
+                        str(collide_cli), "--deny-list",
+                        str(td / "deny-list.txt"), "--allow-list",
+                        str(td / "empty2.txt")])
+        check("missing input invalidates stale artifacts safely",
+              rc == 1 and rc2 == 1
+              and all(not (stale_cli / name).exists()
+                      for name in ARTIFACT_NAMES)
+              and (stale_cli / "keep.txt").read_text(
+                  encoding="utf-8") == "keep"
+              and (collide_cli / "packet.md").read_text(
+                  encoding="utf-8") == "source document\n")
+
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
         try:
@@ -2552,12 +3054,21 @@ def main(argv=None):
         paths = sorted(p for p in inbox.iterdir()
                        if p.is_file() and not p.name.startswith("."))
         if not paths:
+            # Early return still invalidates a prior run's
+            # artifacts: a stale clean packet must not look
+            # current after a failed run.
+            _invalidate_artifacts(paths, Path(args.out))
             print(f"inbox/ is empty ({inbox}). Drop CSV/XLSX/TXT/MD/"
                   "text-PDF files there, or pass paths. "
                   "Try: python3 redact.py selftest", file=sys.stderr)
             return 1
     missing = [p for p in paths if not p.exists()]
     if missing:
+        try:
+            _invalidate_artifacts(paths, Path(args.out))
+        except ValueError as e:
+            print(f"STOP: {e}", file=sys.stderr)
+            return 1
         print(f"not found: {', '.join(str(p) for p in missing)}",
               file=sys.stderr)
         return 1

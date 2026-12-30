@@ -77,7 +77,10 @@ with something on your system:
    required), email, phone, IP. Never-egress classes are
    irreversibly masked with **no vault entry**.
 3. **Deny-list**: known names + variants → consistent `PERSON_1` /
-   `BUSINESS_1` placeholders.
+   `BUSINESS_1` placeholders. A space inside a listed name matches
+   any run of whitespace in the document — multiple spaces, a tab,
+   or a line break — so `Jane Example` also catches a wrapped
+   `Jane` / `Example` across lines.
 4. **Near-miss flag-and-block**: identifier-shaped strings with a
    confusable letter, a failed checksum, or a missing digit are
    flagged and block egress — never auto-redacted, never silently
