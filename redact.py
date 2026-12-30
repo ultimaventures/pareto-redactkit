@@ -278,11 +278,22 @@ RECOGNIZERS = [
 ]
 
 # Bank account: digit run only with context word nearby (no checksum
-# exists; bare runs are amounts/invoice numbers).
+# exists; bare runs are amounts/invoice numbers). One shared run
+# shape everywhere an account value is recognised (prose, Account
+# cells, egress lint): 8-17 digits, at most one separator between
+# digits, separators from the same SEP set as the other identifiers
+# (en-dash / NBSP / dot / U+2212 forms word processors produce).
+# Single-separator-only keeps "account 12345678. 2024" from
+# swallowing the next sentence's year.
+ACCOUNT_RUN = (r"\d(?:[-. \u00a0\u202f\u2010-\u2015\u2212]?\d)"
+               r"{7,16}")
+ACCOUNT_RUN_RE = re.compile(
+    ACCOUNT_RUN + r"(?!\d|[-. \u00a0\u202f\u2010-\u2015\u2212]\d)")
 BANK_ACCOUNT_RE = re.compile(
     r"(?i)\b(?:account|acct|a/c)\s*(?:#|no\.?|number|num)?\s*"
     r"(?:is\b|=)?\s*[:#]?\s*"
-    r"(\d[\d -]{6,20}\d)\b")
+    r"(" + ACCOUNT_RUN + r")"
+    r"(?!\d|[-. \u00a0\u202f\u2010-\u2015\u2212]\d)")
 
 DATE_SHAPE_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}$|^\d{1,2}/\d{1,2}/\d{2,4}$|^\d{1,2}-\d{1,2}-\d{4}$")
@@ -593,9 +604,7 @@ def _account_shaped(value):
     are not; amounts under an Account header are not kept on
     the header's say-so either."""
     v = value.strip()
-    return bool(re.fullmatch(
-        r"\d[\d \-\u00a0\u202f\u2010-\u2014.]*\d", v)
-        and 8 <= len(_digits(v)) <= 17)
+    return bool(re.fullmatch(ACCOUNT_RUN, v))
 
 
 def _header_signals(row, policy):
@@ -637,7 +646,15 @@ def process_table(rows, state, source, use_presidio=False):
     head_signals, head_drops = _header_signals(header, state.policy)
     for idx, row in enumerate(body[:3], start=2):
         signals, drops = _header_signals(row, state.policy)
-        label_like = all(len(_digits(c or "")) < 5 for c in row)
+        # A purely numeric cell is data, not a label: a ledger
+        # row like "Bank account fee,Debit,10" carries two policy
+        # signals in its text cells but is not a header row.
+        label_like = all(
+            len(_digits(c or "")) < 5
+            and not re.fullmatch(
+                r"[$€£]?\(?-?[\d,]+(?:\.\d+)?%?\)?",
+                (c or "").strip())
+            for c in row)
         if (label_like and drops - head_drops and signals >= 2
                 and (any(not (h or "").strip() for h in header)
                      or signals > head_signals)):
@@ -689,17 +706,23 @@ def process_table(rows, state, source, use_presidio=False):
             value = (value or "").strip()
             if action == "drop":
                 continue
-            if value and _account_shaped(value) and any(
+            if value and any(
                     re.search(p, normalize_header(h))
                     for p in state.policy.get(
                         "account_value_headers",
                         [r"^account$", r"account name"])):
-                # "Account" is kept for names (Payroll); a cell
-                # that is itself an account number masks anyway.
-                state.bump("BANK_ACCOUNT")
-                state.never_egress_found = True
-                cells.append("[BANK_ACCOUNT-REMOVED]")
-                continue
+                # "Account" is kept for names (Payroll); an
+                # account-number-shaped run anywhere in the cell
+                # ("Checking 987654321012") masks anyway, keeping
+                # the name text. Short ledger codes (10100) stay.
+                masked, n = ACCOUNT_RUN_RE.subn(
+                    "[BANK_ACCOUNT-REMOVED]", value)
+                if n:
+                    collect_near_misses(masked, state, source)
+                    state.bump("BANK_ACCOUNT")
+                    state.never_egress_found = True
+                    cells.append(redact_text(masked, state, source))
+                    continue
             if action == "placeholder" and value:
                 cls = never_egress_cls(value)
                 if cls:
@@ -803,6 +826,17 @@ def read_xlsx(path):
                     t = c.get("t")
                     v = c.find("m:v", ns)
                     is_el = c.find("m:is", ns)
+                    if (c.find("m:f", ns) is not None
+                            and v is None and is_el is None):
+                        # Formula with no cached result: emitting
+                        # a blank would silently drop the value.
+                        raise ValueError(
+                            f"{path.name}: cell {ref or '?'} is a "
+                            "formula with no cached result — "
+                            "recalculation is needed before its "
+                            "value can be read. Re-export from a "
+                            "spreadsheet app that recalculates, "
+                            "then re-run.")
                     if t == "s" and v is not None:
                         value = shared[int(v.text)]
                     elif is_el is not None:
@@ -1075,12 +1109,24 @@ def egress_lint(packet, state):
     # re-scan catching any other path into the packet.)
     account_headers = state.policy.get(
         "account_value_headers", [r"^account$", r"account name"])
+
+    def md_cells(line):
+        # Split on unescaped pipes only: a cell containing \|
+        # must not shift the account column's index.
+        body = line.strip()
+        if body.startswith("|"):
+            body = body[1:]
+        if body.endswith("|") and not body.endswith("\\|"):
+            body = body[:-1]
+        return [c.strip().replace("\\|", "|") for c in
+                re.split(r"(?<!\\)\|", body)]
+
     lines = packet.splitlines()
     for i, line in enumerate(lines[:-1]):
         if not (line.startswith("|")
                 and re.fullmatch(r"\|[\s:|-]+\|", lines[i + 1])):
             continue
-        header = [c.strip() for c in line.strip().strip("|").split("|")]
+        header = md_cells(line)
         cols = [j for j, h in enumerate(header)
                 if any(re.search(p, normalize_header(h))
                        for p in account_headers)]
@@ -1089,9 +1135,9 @@ def egress_lint(packet, state):
         for row_line in lines[i + 2:]:
             if not row_line.startswith("|"):
                 break
-            cells = [c.strip() for c in
-                     row_line.strip().strip("|").split("|")]
-            if any(j < len(cells) and _account_shaped(cells[j])
+            cells = md_cells(row_line)
+            if any(j < len(cells)
+                   and ACCOUNT_RUN_RE.search(cells[j])
                    for j in cols):
                 problems.append(
                     "never-egress BANK_ACCOUNT still in packet "
@@ -1792,6 +1838,127 @@ def selftest():
                            ["x.txt"], [])
         check("presidio not run still reported not run",
               "Not run (v0 core)" in rep)
+
+        # --- Re-review of e1c8b8d: one seeded check per finding ---
+        # Account separators in prose: en-dash, NBSP, dot,
+        # U+2212, U+2015 all mask; a following sentence year is
+        # not swallowed.
+        (td / "acctsep.txt").write_text(
+            "Bank account: 98765\u201343210. "
+            "Bank account: 98765\u00a043210. "
+            "Bank account: 98765.43210. "
+            "Bank account: 98765\u221243210. "
+            "Bank account: 98765\u201543210. "
+            "The account 12345678. 2024 was a good year.\n",
+            encoding="utf-8")
+        st, probs = run([td / "acctsep.txt"], td / "outacctsep",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outacctsep" / "packet.md").read_text(
+            encoding="utf-8")
+        check("account en-dash/NBSP/dot/U+2212/U+2015 masked, "
+              "year kept",
+              "98765" not in pkt and "43210" not in pkt
+              and "2024 was a good year" in pkt and probs == [])
+
+        # Account column: name + number masks the number only;
+        # names and short ledger codes survive; U+2212 whole
+        # cell masks.
+        (td / "acctcell.csv").write_text(
+            "Account,Amount\n"
+            "Checking 987654321012,10\n"
+            "987654321013 - Operating,10\n"
+            "98765\u221243210,10\n"
+            "Payroll,10\n"
+            "10100 Checking,10\n", encoding="utf-8")
+        st, probs = run([td / "acctcell.csv"], td / "outacctcell",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outacctcell" / "packet.md").read_text(
+            encoding="utf-8")
+        check("account cell name+number masks number, keeps name",
+              "987654321012" not in pkt
+              and "987654321013" not in pkt
+              and "98765" not in pkt
+              and "Checking [BANK_ACCOUNT-REMOVED]" in pkt
+              and "[BANK_ACCOUNT-REMOVED] - Operating" in pkt
+              and "Payroll" in pkt
+              and "10100 Checking" in pkt and probs == [])
+
+        # Ordinary ledger rows are not headers, whatever the
+        # amount's size.
+        for amt in ("10", "10000"):
+            (td / "ledger.csv").write_text(
+                "Description,Type,Value\n"
+                f"Bank account fee,Debit,{amt}\n",
+                encoding="utf-8")
+            st, probs = run([td / "ledger.csv"], td / "outledger",
+                            td / "deny-list.txt",
+                            td / "empty2.txt", None)
+            pkt = (td / "outledger" / "packet.md").read_text(
+                encoding="utf-8")
+            check(f"ledger row amount {amt} not taken as header",
+                  "Bank account fee" in pkt and amt in pkt
+                  and probs == [])
+
+        # XLSX formula without a cached result stops; with one,
+        # the cached value reads.
+        def write_book(name, cell_xml):
+            with zipfile.ZipFile(td / name, "w") as zf:
+                zf.writestr(
+                    "xl/workbook.xml",
+                    f'<workbook xmlns="{ns_main}" '
+                    f'xmlns:r="{ns_r}"><sheets>'
+                    '<sheet name="Sheet" sheetId="1" '
+                    'r:id="rId1"/></sheets></workbook>')
+                zf.writestr(
+                    "xl/_rels/workbook.xml.rels",
+                    '<Relationships xmlns="http://schemas.'
+                    'openxmlformats.org/package/2006/'
+                    'relationships"><Relationship Id="rId1" '
+                    'Type="x" Target="worksheets/sheet1.xml"/>'
+                    '</Relationships>')
+                zf.writestr(
+                    "xl/worksheets/sheet1.xml",
+                    f'<worksheet xmlns="{ns_main}"><sheetData>'
+                    '<row><c r="A1" t="inlineStr"><is><t>Amount'
+                    '</t></is></c></row>'
+                    f'<row>{cell_xml}</row>'
+                    '</sheetData></worksheet>')
+
+        write_book("formula.xlsx",
+                   '<c r="A2"><f>SUM(100,200)</f></c>')
+        try:
+            run([td / "formula.xlsx"], td / "outformula",
+                td / "deny-list.txt", td / "empty2.txt", None)
+            check("xlsx formula without cached result stops", False)
+        except ValueError as e:
+            check("xlsx formula without cached result stops",
+                  "cached result" in str(e))
+        write_book("formula2.xlsx",
+                   '<c r="A2"><f>SUM(100,200)</f><v>300</v></c>')
+        st, probs = run([td / "formula2.xlsx"], td / "outformula2",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outformula2" / "packet.md").read_text(
+            encoding="utf-8")
+        check("xlsx formula cached result reads",
+              "300" in pkt and probs == [])
+
+        # Escaped pipe must not shift the account column in
+        # egress lint; embedded name+number in a markdown
+        # account cell blocks too.
+        (td / "pipe.md").write_text(
+            "| Note | Account |\n|---|---|\n"
+            "| a\\|b | 9876543210 |\n", encoding="utf-8")
+        st, probs = run([td / "pipe.md"], td / "outpipe",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        check("escaped pipe does not hide account cell from lint",
+              bool(probs))
+        (td / "pipe2.md").write_text(
+            "| Account | Amount |\n|---|---|\n"
+            "| Checking 987654321012 | 10 |\n", encoding="utf-8")
+        st, probs = run([td / "pipe2.md"], td / "outpipe2",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        check("markdown account name+number blocks in lint",
+              bool(probs))
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
