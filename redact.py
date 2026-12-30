@@ -280,20 +280,29 @@ RECOGNIZERS = [
 # Bank account: digit run only with context word nearby (no checksum
 # exists; bare runs are amounts/invoice numbers). One shared run
 # shape everywhere an account value is recognised (prose, Account
-# cells, egress lint): 8-17 digits, at most one separator between
-# digits, separators from the same SEP set as the other identifiers
-# (en-dash / NBSP / dot / U+2212 forms word processors produce).
-# Single-separator-only keeps "account 12345678. 2024" from
-# swallowing the next sentence's year.
-ACCOUNT_RUN = (r"\d(?:[-. \u00a0\u202f\u2010-\u2015\u2212]?\d)"
-               r"{7,16}")
-ACCOUNT_RUN_RE = re.compile(
-    ACCOUNT_RUN + r"(?!\d|[-. \u00a0\u202f\u2010-\u2015\u2212]\d)")
+# cells, egress lint): 8-17 digits, separators from the same SEP set
+# as the other identifiers (en-dash / NBSP / dot / U+2212 forms word
+# processors produce). A separator may repeat or carry surrounding
+# spaces ("98765 - 43210", "98765  43210" — the forms a human types
+# around a dash), but a dot never carries a following space, so
+# "account 12345678. 2024" still ends at the sentence dot instead of
+# swallowing the next sentence's year. The trailing guard rejects a
+# match that stops mid-run (separator + digit still ahead), except
+# when what follows is a whole date: "account 9876543210 2026-12-01"
+# masks the account and keeps the date, instead of the date pushing
+# the run past 17 digits and rejecting the match entirely.
+ACCOUNT_SEP = (r"(?:[ \u00a0\u202f]*"
+               r"(?:[-\u2010-\u2015\u2212][ \u00a0\u202f]*)+"
+               r"|[ \u00a0\u202f]+|\.+)")
+ACCOUNT_RUN = r"\d(?:" + ACCOUNT_SEP + r"?\d){7,16}"
+ACCOUNT_END = (r"(?:(?!\d|[-. \u00a0\u202f\u2010-\u2015\u2212]\d)"
+               r"|(?=[ \u00a0\u202f]\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
+               r"(?!\d)))")
+ACCOUNT_RUN_RE = re.compile(ACCOUNT_RUN + ACCOUNT_END)
 BANK_ACCOUNT_RE = re.compile(
     r"(?i)\b(?:account|acct|a/c)\s*(?:#|no\.?|number|num)?\s*"
     r"(?:is\b|=)?\s*[:#]?\s*"
-    r"(" + ACCOUNT_RUN + r")"
-    r"(?!\d|[-. \u00a0\u202f\u2010-\u2015\u2212]\d)")
+    r"(" + ACCOUNT_RUN + r")" + ACCOUNT_END)
 
 DATE_SHAPE_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}$|^\d{1,2}/\d{1,2}/\d{2,4}$|^\d{1,2}-\d{1,2}-\d{4}$")
@@ -648,12 +657,18 @@ def process_table(rows, state, source, use_presidio=False):
         signals, drops = _header_signals(row, state.policy)
         # A purely numeric cell is data, not a label: a ledger
         # row like "Bank account fee,Debit,10" carries two policy
-        # signals in its text cells but is not a header row.
+        # signals in its text cells but is not a header row. The
+        # exception is a first row with blank cells — a title row
+        # over a real header whose year column ("Payee,Bank
+        # Acct,2026") is numeric: there the numeric cell must not
+        # disable the guard and let the drop column through.
+        header_has_blank = any(
+            not (h or "").strip() for h in header)
         label_like = all(
             len(_digits(c or "")) < 5
-            and not re.fullmatch(
+            and (header_has_blank or not re.fullmatch(
                 r"[$€£]?\(?-?[\d,]+(?:\.\d+)?%?\)?",
-                (c or "").strip())
+                (c or "").strip()))
             for c in row)
         if (label_like and drops - head_drops and signals >= 2
                 and (any(not (h or "").strip() for h in header)
@@ -721,7 +736,12 @@ def process_table(rows, state, source, use_presidio=False):
                     collect_near_misses(masked, state, source)
                     state.bump("BANK_ACCOUNT")
                     state.never_egress_found = True
-                    cells.append(redact_text(masked, state, source))
+                    retained = redact_text(masked, state, source)
+                    # The retained name text ("Unknown Person")
+                    # still goes through the requested Presidio
+                    # pass like any other kept cell.
+                    presidio_text.append(retained)
+                    cells.append(retained)
                     continue
             if action == "placeholder" and value:
                 cls = never_egress_cls(value)
@@ -827,9 +847,14 @@ def read_xlsx(path):
                     v = c.find("m:v", ns)
                     is_el = c.find("m:is", ns)
                     if (c.find("m:f", ns) is not None
-                            and v is None and is_el is None):
-                        # Formula with no cached result: emitting
-                        # a blank would silently drop the value.
+                            and (v is None
+                                 or (not v.text and t != "str"))
+                            and is_el is None):
+                        # Formula with no cached result (openpyxl
+                        # writes an empty <v/>, not a missing one;
+                        # t="str" legitimately returns ""):
+                        # emitting a blank would silently drop
+                        # the value.
                         raise ValueError(
                             f"{path.name}: cell {ref or '?'} is a "
                             "formula with no cached result — "
@@ -1959,6 +1984,115 @@ def selftest():
                         td / "deny-list.txt", td / "empty2.txt", None)
         check("markdown account name+number blocks in lint",
               bool(probs))
+
+        # --- Re-review of 761c8ed: one seeded check per finding ---
+        # Repeated/spaced separators mask in prose and in an
+        # Account cell; a following sentence year still survives.
+        (td / "acctrep.txt").write_text(
+            "Bank account 98765 - 43210. "
+            "Bank account 98765  43210. "
+            "The account 12345678. 2024 was a good year.\n",
+            encoding="utf-8")
+        (td / "acctrep.csv").write_text(
+            "Account,Amount\n98765 - 43210,10\n",
+            encoding="utf-8")
+        st, probs = run([td / "acctrep.txt", td / "acctrep.csv"],
+                        td / "outacctrep", td / "deny-list.txt",
+                        td / "empty2.txt", None)
+        pkt = (td / "outacctrep" / "packet.md").read_text(
+            encoding="utf-8")
+        check("repeated/spaced account separators masked",
+              "98765" not in pkt and "43210" not in pkt
+              and "2024 was a good year" in pkt and probs == [])
+
+        # The same form inside a placeholder cell must not reach
+        # the vault or report as a placeholder original.
+        (td / "acctph.csv").write_text(
+            "Employee,Amount\nBank account 98765 - 43210,10\n",
+            encoding="utf-8")
+        st, probs = run([td / "acctph.csv"], td / "outacctph",
+                        td / "deny-list.txt", td / "empty2.txt", None)
+        pkt = (td / "outacctph" / "packet.md").read_text(
+            encoding="utf-8")
+        vlt = (td / "outacctph" / "vault.json").read_text(
+            encoding="utf-8")
+        rep = (td / "outacctph" / "report.md").read_text(
+            encoding="utf-8")
+        check("repeated-separator account in placeholder cell "
+              "masked, absent from vault/report",
+              "[BANK_ACCOUNT-REMOVED]" in pkt
+              and "98765" not in pkt and "98765" not in vlt
+              and "98765" not in rep and probs == [])
+
+        # An account number followed by a date masks; the date
+        # itself is kept in prose.
+        (td / "acctdate.txt").write_text(
+            "Bank account 9876543210 2026-12-01\n",
+            encoding="utf-8")
+        (td / "acctdate.csv").write_text(
+            "Account,Amount\n9876543210 2026-12-01,10\n",
+            encoding="utf-8")
+        st, probs = run([td / "acctdate.txt", td / "acctdate.csv"],
+                        td / "outacctdate", td / "deny-list.txt",
+                        td / "empty2.txt", None)
+        pkt = (td / "outacctdate" / "packet.md").read_text(
+            encoding="utf-8")
+        check("account followed by date masked, date kept",
+              "9876543210" not in pkt
+              and "[BANK_ACCOUNT-REMOVED] 2026-12-01" in pkt
+              and probs == [])
+
+        # A numeric (year) cell in the real header must not
+        # disable the title-row guard.
+        (td / "titleyear.csv").write_text(
+            "Vendor Report,,\nPayee,Bank Acct,2026\n"
+            "Acme,987654321012,5\n", encoding="utf-8")
+        try:
+            run([td / "titleyear.csv"], td / "outtitleyear",
+                td / "deny-list.txt", td / "empty2.txt", None)
+            check("title row over year header stops", False)
+        except ValueError as e:
+            check("title row over year header stops",
+                  "title row" in str(e))
+
+        # Retained Account text goes through the Presidio pass.
+        (td / "acctpres.csv").write_text(
+            "Account,Amount\nUnknown Person 987654321012,10\n",
+            encoding="utf-8")
+        presidio_calls = []
+        real_presidio = globals()["presidio_flag_pass"]
+        globals()["presidio_flag_pass"] = (
+            lambda text, state: presidio_calls.append(text))
+        try:
+            run([td / "acctpres.csv"], td / "outacctpres",
+                td / "deny-list.txt", td / "empty2.txt", None,
+                use_presidio=True)
+        finally:
+            globals()["presidio_flag_pass"] = real_presidio
+        check("presidio pass sees retained Account text",
+              any("Unknown Person" in call
+                  for call in presidio_calls)
+              and not any("987654321012" in call
+                          for call in presidio_calls))
+
+        # Empty <v/> is an uncached formula (openpyxl form);
+        # t="str" with empty <v/> legitimately returns "".
+        write_book("formula3.xlsx",
+                   '<c r="A2"><f>SUM(100,200)</f><v/></c>')
+        try:
+            run([td / "formula3.xlsx"], td / "outformula3",
+                td / "deny-list.txt", td / "empty2.txt", None)
+            check("xlsx empty-v formula stops", False)
+        except ValueError as e:
+            check("xlsx empty-v formula stops",
+                  "cached result" in str(e))
+        write_book("formula4.xlsx",
+                   '<c r="A2" t="str"><f>""</f><v/></c>')
+        st, probs = run([td / "formula4.xlsx"], td / "outformula4",
+                        td / "deny-list.txt", td / "empty2.txt",
+                        None)
+        check("xlsx t=str empty formula reads as blank",
+              probs == [])
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
