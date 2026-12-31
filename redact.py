@@ -1387,17 +1387,31 @@ def process_table(rows, state, source, use_presidio=False):
         # over "Bank Account,Debit" is a ledger row naming
         # the account; numbers under it mask either way). A
         # sensitive header displaced into an unprotected
-        # column (SSN under Description) still stops.
-        protected_drops = bool(drop_cols) and all(
-            i < len(header)
-            and re.search(r"\b(account|acct)\b",
-                          normalize_header(row[i]))
-            and any(re.search(p, normalize_header(header[i]))
-                    for p in state.policy.get(
-                        "account_value_headers",
-                        DEFAULT_POLICY[
-                            "account_value_headers"]))
-            for i in drop_cols)
+        # column (SSN under Description) still stops, and so
+        # does a placeholder header displaced the same way
+        # ("Bank Account,Employee" under "Account,
+        # Description" once shipped the employee names raw:
+        # the drop column was protected, the PERSON column
+        # was not).
+        displaced_placeholder = any(
+            classify_column(c, state.policy)[0] == "placeholder"
+            and (i >= len(header)
+                 or classify_column(header[i], state.policy)
+                 != classify_column(c, state.policy))
+            for i, c in enumerate(row))
+        protected_drops = (
+            bool(drop_cols) and not displaced_placeholder
+            and all(
+                i < len(header)
+                and re.search(r"\b(account|acct)\b",
+                              normalize_header(row[i]))
+                and any(re.search(p,
+                                  normalize_header(header[i]))
+                        for p in state.policy.get(
+                            "account_value_headers",
+                            DEFAULT_POLICY[
+                                "account_value_headers"]))
+                for i in drop_cols))
         if (drops - head_drops and signals >= 2
                 and ((account_under_drop and title_evidence)
                      or (label_like
@@ -1512,14 +1526,17 @@ def process_table(rows, state, source, use_presidio=False):
                             # a bare account beside the
                             # grouped candidate ("876543210987;
                             # 98765/43210") survives raw in
-                            # report.md. The grouped candidate
-                            # itself stays reviewable.
+                            # report.md. Pass every span
+                            # unfiltered: an exact identifier
+                            # overlapping the candidate (an SSN
+                            # sharing its last four digits,
+                            # "123-45-6789/987654321012") must
+                            # mask in the context too. The
+                            # grouped candidate itself stays
+                            # flagged in the span field.
                             "context": _sanitized_snippet(
                                 value, m.start(), m.end(),
-                                [s for s in
-                                 exact_spans(value) + runs
-                                 if s[1] <= m.start()
-                                 or s[0] >= m.end()])})
+                                exact_spans(value) + runs)})
                 if grouped or runs:
                     # Judge independent near-misses on the
                     # original cell (masking first shortens
@@ -1570,18 +1587,16 @@ def process_table(rows, state, source, use_presidio=False):
                                     "kind": "BANK_ACCOUNT",
                                     "span": m.group(),
                                     "source": source,
-                                    # Same header-context rule
-                                    # as the value-checked path
-                                    # above: account runs join
-                                    # exact spans in the
-                                    # sanitizer, grouped
-                                    # candidate stays reviewable.
+                                    # Same rule as the
+                                    # value-checked path above:
+                                    # account runs join every
+                                    # exact span, unfiltered, in
+                                    # the sanitizer; the grouped
+                                    # candidate stays flagged.
                                     "context": _sanitized_snippet(
                                         value, m.start(), m.end(),
-                                        [s for s in
-                                         exact_spans(value) + runs
-                                         if s[1] <= m.start()
-                                         or s[0] >= m.end()])})
+                                        exact_spans(value)
+                                        + runs)})
                         # Masking whole must not swallow an
                         # independent near-miss elsewhere in
                         # the cell ("... 987654321012 SSN
@@ -4674,6 +4689,70 @@ def selftest():
               and "3.78282246310005E14" not in pkt
               and "378282246310005" not in pkt
               and "[CREDIT_CARD-REMOVED]" in pkt)
+
+        # --- CodeRabbit review of b0a892a: two findings ---
+        # 1. A placeholder header displaced under an
+        # unprotected column defeats the signal-tie ledger
+        # exception ("Bank Account,Employee" under
+        # "Account,Description" shipped names raw), while
+        # the intended "Bank Account,Debit" row above stays
+        # accepted. 2. An exact identifier overlapping the
+        # grouped candidate (SSN sharing its last four)
+        # masks in the flag context on both masking paths,
+        # so report.md carries no raw SSN; the grouped
+        # candidate stays flagged and the packet blocked.
+        (td / "tieperson.csv").write_text(
+            "Account,Description\n"
+            "Bank Account,Employee\n"
+            "987654321012,Alice Exampleton\n",
+            encoding="utf-8")
+        tieperson_ok = True
+        for label, policy in (("default", None),
+                              ("schema",
+                               BASE / "schema-policy.json")):
+            try:
+                run([td / "tieperson.csv"],
+                    td / f"outtieperson{label}",
+                    td / "deny-list.txt", td / "empty2.txt",
+                    policy)
+                tieperson_ok = False
+            except ValueError as e:
+                tieperson_ok = tieperson_ok and \
+                    "looks like the real header" in str(e)
+        check("displaced placeholder header defeats "
+              "signal-tie exception (both policies)",
+              tieperson_ok)
+
+        overlap_ok = True
+        for hdr in ("Checking Account (Holder Name)",
+                    "Account"):
+            (td / "overlap.csv").write_text(
+                f"{hdr},Amount\n"
+                "123-45-6789/987654321012,10\n",
+                encoding="utf-8")
+            for label, policy in (("default", None),
+                                  ("schema",
+                                   BASE / "schema-policy.json")):
+                out = td / f"outoverlap{label}{len(hdr)}"
+                st, probs = run([td / "overlap.csv"], out,
+                                td / "deny-list.txt",
+                                td / "empty2.txt", policy)
+                pkt = (out / "packet.md").read_text(
+                    encoding="utf-8")
+                vault = (out / "vault.json").read_text(
+                    encoding="utf-8")
+                report = (out / "report.md").read_text(
+                    encoding="utf-8")
+                overlap_ok = overlap_ok and bool(probs) \
+                    and any(nm["span"]
+                            == "6789/987654321012"
+                            for nm in st.near_misses) \
+                    and "123-45-6789" not in pkt \
+                    and "123-45-6789" not in vault \
+                    and "123-45-6789" not in report
+        check("overlapping exact identifier masks in flag "
+              "context (both paths, both policies)",
+              overlap_ok)
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
