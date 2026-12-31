@@ -1219,8 +1219,8 @@ def _is_header_label(cell, policy):
     """Cell is a header label, not a ledger description that
     merely contains a policy word: a policy pattern matches and
     every remaining word is header vocabulary ("Bank Acct",
-    "Bank Account Number"), where "Bank account fee" leaves
-    "fee" over and is data."""
+    "Bank Account Number", "Employee Full Name"), where "Bank
+    account fee" leaves "fee" over and is data."""
     h = normalize_header(cell or "")
     if not h:
         return False
@@ -1235,7 +1235,10 @@ def _is_header_label(cell, policy):
     for p in patterns:
         m = re.search(p, h)
         if m and all(w in ("bank", "number", "no", "id",
-                           "name", "type")
+                           "name", "type", "full", "legal",
+                           "first", "last", "middle",
+                           "preferred", "display", "given",
+                           "family")
                      for w in (h[:m.start()] + " "
                                + h[m.end():]).split()):
             return True
@@ -4813,6 +4816,36 @@ def selftest():
                 and "Employee benefits" in pkt
         check("ledger description with placeholder word "
               "stays data (both policies)", ledger_ok)
+
+        # --- CodeRabbit review of 0a8ca2f: one finding ---
+        # A qualified name header ("Employee Full Name",
+        # "Employee Legal Name") displaced under Description
+        # is a header, not a ledger description: it stops
+        # under both policies, so the name below it cannot
+        # ship raw. The "Employee benefits" row above stays
+        # data.
+        qualified_ok = True
+        for hdr in ("Employee Full Name",
+                    "Employee Legal Name"):
+            (td / "qualified.csv").write_text(
+                "Account,Description\n"
+                f"Bank Account,{hdr}\n"
+                "987654321012,Alice Exampleton\n",
+                encoding="utf-8")
+            for label, policy in (("default", None),
+                                  ("schema",
+                                   BASE / "schema-policy.json")):
+                try:
+                    run([td / "qualified.csv"],
+                        td / f"outqualified{label}{len(hdr)}",
+                        td / "deny-list.txt",
+                        td / "empty2.txt", policy)
+                    qualified_ok = False
+                except ValueError as e:
+                    qualified_ok = qualified_ok and \
+                        "looks like the real header" in str(e)
+        check("displaced qualified employee name header "
+              "stops (both policies)", qualified_ok)
 
         (td / "employee_123-45-6789.txt").write_text(
             "hello 123-45-67B9\n", encoding="utf-8")
