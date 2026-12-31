@@ -21,6 +21,7 @@ import sys
 import zipfile
 import zlib
 from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -1379,12 +1380,31 @@ def process_table(rows, state, source, use_presidio=False):
         # under Description. A genuine qualified header stays
         # accepted because its data rows are not label-like
         # header rows / carry no title evidence, not because
-        # its signal count wins a tie.
+        # its signal count wins a tie. The one tie that is
+        # data, not a displaced header: every new drop header
+        # is account-family and sits under an already
+        # value-checked account column ("Account,Description"
+        # over "Bank Account,Debit" is a ledger row naming
+        # the account; numbers under it mask either way). A
+        # sensitive header displaced into an unprotected
+        # column (SSN under Description) still stops.
+        protected_drops = bool(drop_cols) and all(
+            i < len(header)
+            and re.search(r"\b(account|acct)\b",
+                          normalize_header(row[i]))
+            and any(re.search(p, normalize_header(header[i]))
+                    for p in state.policy.get(
+                        "account_value_headers",
+                        DEFAULT_POLICY[
+                            "account_value_headers"]))
+            for i in drop_cols)
         if (drops - head_drops and signals >= 2
                 and ((account_under_drop and title_evidence)
                      or (label_like
                          and (header_has_blank
-                              or signals >= head_signals)))):
+                              or signals > head_signals
+                              or (signals == head_signals
+                                  and not protected_drops))))):
             raise ValueError(
                 f"{source}: row {idx} looks like the real header "
                 f"({', '.join(c for c in row if c)}) under a "
@@ -1486,9 +1506,18 @@ def process_table(rows, state, source, use_presidio=False):
                             "tier": "N3" if digits == 7 else "N2",
                             "kind": "BANK_ACCOUNT",
                             "span": m.group(), "source": source,
+                            # exact_spans has no header
+                            # context: include the account
+                            # runs this header identified, or
+                            # a bare account beside the
+                            # grouped candidate ("876543210987;
+                            # 98765/43210") survives raw in
+                            # report.md. The grouped candidate
+                            # itself stays reviewable.
                             "context": _sanitized_snippet(
                                 value, m.start(), m.end(),
-                                [s for s in exact_spans(value)
+                                [s for s in
+                                 exact_spans(value) + runs
                                  if s[1] <= m.start()
                                  or s[0] >= m.end()])})
                 if grouped or runs:
@@ -1541,10 +1570,16 @@ def process_table(rows, state, source, use_presidio=False):
                                     "kind": "BANK_ACCOUNT",
                                     "span": m.group(),
                                     "source": source,
+                                    # Same header-context rule
+                                    # as the value-checked path
+                                    # above: account runs join
+                                    # exact spans in the
+                                    # sanitizer, grouped
+                                    # candidate stays reviewable.
                                     "context": _sanitized_snippet(
                                         value, m.start(), m.end(),
                                         [s for s in
-                                         exact_spans(value)
+                                         exact_spans(value) + runs
                                          if s[1] <= m.start()
                                          or s[0] >= m.end()])})
                         # Masking whole must not swallow an
@@ -1810,6 +1845,40 @@ def read_xlsx(path):
                                 "spreadsheetml/2006/main}t"))
                     elif v is not None:
                         value = v.text or ""
+                        if t in (None, "n") and re.fullmatch(
+                                r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+                                r"[eE][+-]?\d+",
+                                value.strip()):
+                            # A numeric cell in scientific
+                            # notation ("3.78282246310005E14")
+                            # is the same number as its plain
+                            # form (a Luhn-valid card), but no
+                            # recognizer or lint expands it, so
+                            # it shipped clean. Expand losslessly
+                            # before recognition (and before the
+                            # date/duration checks below, which
+                            # judge the expanded value); an
+                            # exponent too large to expand
+                            # safely stops instead of guessing.
+                            try:
+                                dec = Decimal(value.strip())
+                            except InvalidOperation:
+                                dec = None
+                            if dec is None or abs(
+                                    dec.as_tuple().exponent) > 1000 \
+                                    or (dec and abs(
+                                        dec.adjusted()) > 1000):
+                                raise ValueError(
+                                    f"{path.name}: cell "
+                                    f"{ref or '?'} has an "
+                                    "unsupported numeric "
+                                    "representation — re-export "
+                                    "with plain decimal values, "
+                                    "then re-run.")
+                            # format(..., "f") is exact;
+                            # normalize() would round past the
+                            # 28-digit decimal context.
+                            value = format(dec, "f")
                         if t in (None, "n") and value and \
                                 c.get("s", "").isdigit() and \
                                 int(c.get("s")) in \
@@ -4526,6 +4595,85 @@ def selftest():
               "signals do not dismiss displaced header, "
               "overlapping spans union-mask (both policies)",
               review_ok)
+
+        # --- CodeRabbit review of d8c88f4: three findings ---
+        # 1. A signal-count tie alone does not reject a valid
+        # ledger row ("Account,Description" over "Bank
+        # Account,Debit"): the account name sits under an
+        # already value-checked column, unlike the displaced
+        # SSN above. 2. Flag contexts include header-derived
+        # account runs, so a bare account beside a grouped
+        # candidate reaches neither packet nor report (both
+        # masking paths, both policies), while the grouped
+        # candidate stays flagged and the packet blocked.
+        # 3. A numeric XLSX cell in scientific notation
+        # expands losslessly before recognition, so the card
+        # it encodes masks like its plain form.
+        (td / "tieledger.csv").write_text(
+            "Account,Description\n"
+            "Bank Account,Debit\n"
+            "987654321012,Debit\n",
+            encoding="utf-8")
+        tie_ok = True
+        for label, policy in (("default", None),
+                              ("schema",
+                               BASE / "schema-policy.json")):
+            st, probs = run([td / "tieledger.csv"],
+                            td / f"outtie{label}",
+                            td / "deny-list.txt", td / "empty2.txt",
+                            policy)
+            pkt = (td / f"outtie{label}"
+                   / "packet.md").read_text(encoding="utf-8")
+            tie_ok = tie_ok and probs == [] \
+                and "Bank Account" in pkt \
+                and "987654321012" not in pkt \
+                and "[BANK_ACCOUNT-REMOVED]" in pkt
+        check("signal-count tie under value-checked account "
+              "column is a ledger row (both policies)", tie_ok)
+
+        flagctx_ok = True
+        for hdr in ("Checking Account (Holder Name)",
+                    "Account"):
+            (td / "flagctx.csv").write_text(
+                f"{hdr},Amount\n"
+                "876543210987; 98765/43210,10\n",
+                encoding="utf-8")
+            for label, policy in (("default", None),
+                                  ("schema",
+                                   BASE / "schema-policy.json")):
+                out = td / f"outflagctx{label}{len(hdr)}"
+                st, probs = run([td / "flagctx.csv"], out,
+                                td / "deny-list.txt",
+                                td / "empty2.txt", policy)
+                pkt = (out / "packet.md").read_text(
+                    encoding="utf-8")
+                vault = (out / "vault.json").read_text(
+                    encoding="utf-8")
+                report = (out / "report.md").read_text(
+                    encoding="utf-8")
+                flagctx_ok = flagctx_ok and bool(probs) \
+                    and any(nm["span"] == "98765/43210"
+                            for nm in st.near_misses) \
+                    and "876543210987" not in pkt \
+                    and "876543210987" not in vault \
+                    and "876543210987" not in report
+        check("flag context sanitizes header-derived account "
+              "run beside grouped candidate (both paths, "
+              "both policies)", flagctx_ok)
+
+        write_book("scinot.xlsx",
+                   '<c r="A2"><v>3.78282246310005E14</v></c>')
+        st, probs = run([td / "scinot.xlsx"], td / "outscinot",
+                        td / "deny-list.txt", td / "empty2.txt",
+                        None)
+        pkt = (td / "outscinot" / "packet.md").read_text(
+            encoding="utf-8")
+        check("xlsx scientific-notation numeric expands "
+              "before recognition (card masked)",
+              probs == []
+              and "3.78282246310005E14" not in pkt
+              and "378282246310005" not in pkt
+              and "[CREDIT_CARD-REMOVED]" in pkt)
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
