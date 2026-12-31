@@ -1393,8 +1393,25 @@ def process_table(rows, state, source, use_presidio=False):
         # Description" once shipped the employee names raw:
         # the drop column was protected, the PERSON column
         # was not).
+        # A placeholder-pattern match alone is not header
+        # evidence: "Employee benefits" is a ledger
+        # description, not a displaced "Employee" header.
+        # Require header-label shape (every remaining word
+        # header vocabulary, or every word itself a
+        # placeholder/drop label: "Employee Email").
+        def _placeholder_header(cell):
+            if classify_column(cell, state.policy)[0] != \
+                    "placeholder":
+                return False
+            if _is_header_label(cell, state.policy):
+                return True
+            words = normalize_header(cell).split()
+            return bool(words) and all(
+                classify_column(w, state.policy)[0]
+                in ("placeholder", "drop") for w in words)
+
         displaced_placeholder = any(
-            classify_column(c, state.policy)[0] == "placeholder"
+            _placeholder_header(c)
             and (i >= len(header)
                  or classify_column(header[i], state.policy)
                  != classify_column(c, state.policy))
@@ -2107,20 +2124,30 @@ def presidio_flag_pass(text, state):
 
 # ---------------------------------------------------------------- pipeline
 
-def process_file(path, state, use_presidio=False):
+def process_file(path, state, use_presidio=False, source=None):
+    # source is the redacted filename label: every report.md
+    # reference (near-miss, warning, schema-policy entries)
+    # names the source by label, never the raw filename, so a
+    # never-egress identifier in a filename stays out of the
+    # report just as it stays out of the packet.
+    if source is None:
+        source = path.name
     suffix = path.suffix.lower()
     if suffix == ".csv" or suffix == ".tsv":
-        return process_table(read_csv(path), state, path.name,
+        return process_table(read_csv(path), state, source,
                              use_presidio)
     if suffix == ".xlsx":
         parts = []
         for sheet, rows in read_xlsx(path).items():
-            # Sheet names are packet metadata: redact like text.
-            collect_near_misses(sheet, state, path.name)
-            label = redact_text(sheet, state, path.name)
+            # Sheet names are packet metadata: redact like text,
+            # and name the sheet by its redacted label in
+            # report entries too.
+            label = redact_text(sheet, state, source)
+            collect_near_misses(sheet, state,
+                                f"{source}:{label}")
             parts.append(f"### Sheet: {label}\n")
             parts.append(process_table(rows, state,
-                                       f"{path.name}:{sheet}",
+                                       f"{source}:{label}",
                                        use_presidio))
         return "\n".join(parts)
     if suffix in (".txt", ".md"):
@@ -2129,24 +2156,24 @@ def process_file(path, state, use_presidio=False):
         text = read_pdf_text(path)
         if text is None:
             raise ValueError(
-                f"{path.name}: no extractable text layer — this looks "
+                f"{source}: no extractable text layer — this looks "
                 "like a scanned/image PDF. v0 stops here rather than "
                 "guessing (OCR is a later phase, EX-16/EX-17). Export "
                 "text/CSV from the source system instead.")
         state.warnings.append(
-            f"{path.name}: PDF text extracted with stdlib parser; "
+            f"{source}: PDF text extracted with stdlib parser; "
             "layout/tables may be flattened — review packet closely.")
     else:
         raise ValueError(
-            f"{path.name}: unsupported type {suffix!r} "
+            f"{source}: unsupported type {suffix!r} "
             "(v0: .csv .tsv .xlsx .txt .md, text-layer .pdf)")
     if re.search(r"\$\s?[\d,]+\.\d{2}|revenue|payroll|balance sheet|"
                  r"profit|invoice", text, re.I):
         state.financial = True
-    collect_near_misses(text, state, path.name)
+    collect_near_misses(text, state, source)
     if use_presidio:
         presidio_flag_pass(text, state)
-    return redact_text(text, state, path.name) + "\n"
+    return redact_text(text, state, source) + "\n"
 
 
 def egress_lint(packet, state):
@@ -2424,11 +2451,16 @@ def run(paths, out_dir, deny_path, allow_path, policy_path,
     state = State(load_deny(deny_path), load_allow(allow_path),
                   load_policy(policy_path))
     sections = []
+    labels = []
     for path in paths:
-        # Filenames are packet metadata: redact like any other text.
-        collect_near_misses(path.name, state, path.name)
-        label = redact_text(path.name, state, path.name)
-        body = process_file(path, state, use_presidio)
+        # Filenames are packet metadata: redact like any other
+        # text, and use the redacted label as the source name
+        # everywhere report.md references the file.
+        label = redact_text(path.name, state, "filename")
+        collect_near_misses(path.name, state, label)
+        labels.append(label)
+        body = process_file(path, state, use_presidio,
+                            source=label)
         sections.append(f"## Source: {label}\n\n{body}")
     packet = "# Redacted packet\n\n" + "\n".join(sections)
     problems = egress_lint(packet, state)
@@ -2438,7 +2470,7 @@ def run(paths, out_dir, deny_path, allow_path, policy_path,
                   + packet)
     (out_dir / "packet.md").write_text(packet, encoding="utf-8")
     (out_dir / "report.md").write_text(
-        build_report(state, [p.name for p in paths], problems),
+        build_report(state, labels, problems),
         encoding="utf-8")
     (out_dir / "vault.json").write_text(
         json.dumps({"_warning": "SENSITIVE local-only placeholder map. "
@@ -4753,6 +4785,47 @@ def selftest():
         check("overlapping exact identifier masks in flag "
               "context (both paths, both policies)",
               overlap_ok)
+
+        # --- CodeRabbit review of 3f268f4: two findings ---
+        # 1. An ordinary ledger description containing a
+        # placeholder word ("Employee benefits") is data, not
+        # a displaced header, under both policies; the real
+        # displaced "Employee" header above still stops.
+        # 2. report.md names sources by redacted label: an
+        # SSN in the filename reaches neither the Sources
+        # line nor a near-miss entry (packet/vault already
+        # clean), while the near-miss still flags/blocks.
+        (td / "ledgerdesc.csv").write_text(
+            "Account,Description\n"
+            "Bank Account,Employee benefits\n",
+            encoding="utf-8")
+        ledger_ok = True
+        for label, policy in (("default", None),
+                              ("schema",
+                               BASE / "schema-policy.json")):
+            out = td / f"outledgerdesc{label}"
+            st, probs = run([td / "ledgerdesc.csv"], out,
+                            td / "deny-list.txt",
+                            td / "empty2.txt", policy)
+            pkt = (out / "packet.md").read_text(
+                encoding="utf-8")
+            ledger_ok = ledger_ok and probs == [] \
+                and "Employee benefits" in pkt
+        check("ledger description with placeholder word "
+              "stays data (both policies)", ledger_ok)
+
+        (td / "employee_123-45-6789.txt").write_text(
+            "hello 123-45-67B9\n", encoding="utf-8")
+        st, probs = run([td / "employee_123-45-6789.txt"],
+                        td / "outfnlabel",
+                        td / "deny-list.txt", td / "empty2.txt",
+                        None)
+        report = (td / "outfnlabel" / "report.md").read_text(
+            encoding="utf-8")
+        check("report.md sources use redacted filename label",
+              bool(probs)
+              and "123-45-6789" not in report
+              and "employee_[SSN-REMOVED].txt" in report)
 
         # Scanned PDF stops.
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
