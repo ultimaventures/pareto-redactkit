@@ -1782,9 +1782,20 @@ def _xlsx_decode_escapes(value):
     decodes to "_" and the text after it is not re-scanned, so
     a literal "_x000D_" the author typed stays literal. Decoded
     CR/CRLF normalize to LF, the line ending the rest of the
-    pipeline matches on."""
-    decoded = re.sub(r"_x([0-9A-Fa-f]{4})_",
-                     lambda m: chr(int(m.group(1), 16)), value)
+    pipeline matches on. A valid surrogate pair written as two
+    escapes (_xD83D__xDE00_) combines into its one code point;
+    an unpaired surrogate stays a surrogate and fails closed
+    when the packet is written, rather than leaking."""
+    def _decode(m):
+        if m.group(2) is not None:
+            hi = int(m.group(1), 16)
+            lo = int(m.group(2), 16)
+            return chr(0x10000 + ((hi - 0xD800) << 10)
+                       + (lo - 0xDC00))
+        return chr(int(m.group(3), 16))
+    decoded = re.sub(
+        r"_x(D[89AB][0-9A-Fa-f]{2})__x(D[CDEF][0-9A-Fa-f]{2})_"
+        r"|_x([0-9A-Fa-f]{4})_", _decode, value)
     return decoded.replace("\r\n", "\n").replace("\r", "\n")
 
 
@@ -1977,8 +1988,18 @@ def read_xlsx(path):
             # get the same escape decoding as cell strings: an
             # identifier split by _x000D_ in a sheet name is the
             # same leak shape as one in a cell.
-            sheets[_xlsx_decode_escapes(
-                sheet.get("name", "Sheet"))] = rows
+            name = _xlsx_decode_escapes(
+                sheet.get("name", "Sheet"))
+            if name in sheets:
+                # Distinct XML names can decode to one key
+                # (Ledger_x000D_A and Ledger_x000A_A both become
+                # "Ledger\nA"); overwriting would silently drop
+                # the first sheet's rows from a clean packet.
+                raise ValueError(
+                    f"{path.name}: sheet names collide after "
+                    f"_xHHHH_ escape decoding ({name!r}) — "
+                    "rename one sheet, then re-run.")
+            sheets[name] = rows
         return sheets
 
 
@@ -2118,7 +2139,10 @@ def egress_lint(packet, state):
         # setext heading underline ("---" under prose) is not
         # read as a one-column table.
         sep = lines[i + 1].strip()
-        if not ("|" in line and "|" in sep and "-" in sep
+        # The header itself may be pipe-less ("Account" over
+        # "|---|" is a one-column table); only the separator
+        # must carry the pipe and dash.
+        if not ("|" in sep and "-" in sep
                 and re.fullmatch(r"\|?[\s:|-]+\|?", sep)):
             continue
         header = md_cells(line)
@@ -2131,7 +2155,14 @@ def egress_lint(packet, state):
             # Rows run to the blank line, pipe-less rows
             # included: a one-cell row under an Account-first
             # header carries no pipe and is still a table row.
-            if not row_line.strip():
+            # A new block also ends the table (GFM needs no
+            # blank line before it): an ATX heading, fence,
+            # blockquote, or thematic break means following
+            # prose is not another Account cell.
+            stripped = row_line.strip()
+            if not stripped or re.match(
+                    r"#{1,6}(?:\s|$)|```|~~~|>|"
+                    r"(?:-{3,}|\*{3,}|_{3,})\s*$", stripped):
                 break
             cells = md_cells(row_line)
             # An account run inside an allow-listed grouped
@@ -4836,6 +4867,70 @@ def selftest():
                   "9876543210\n", probe))
               and bool(probs)
               and pkt.startswith("# DO NOT SEND"))
+
+        # Surrogate-pair escapes combine into one code point;
+        # an unpaired surrogate stays unencodable (fail closed
+        # on packet write), and an authored literal pair stays
+        # literal text.
+        def _unpaired_rejected():
+            try:
+                _xlsx_decode_escapes("_xD83D_").encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+            return False
+        check("xlsx surrogate-pair escapes combine",
+              _xlsx_decode_escapes("_xD83D__xDE00_")
+              == "\U0001F600"
+              and _xlsx_decode_escapes(
+                  "_x005F_xD83D__x005F_xDE00_")
+              == "_xD83D__xDE00_"
+              and _unpaired_rejected())
+
+        # Sheet names colliding after escape decoding stop the
+        # run instead of silently dropping the first sheet.
+        with zipfile.ZipFile(td / "collide.xlsx", "w") as zf:
+            zf.writestr("xl/workbook.xml",
+                        f'<workbook xmlns="{ns_main}" '
+                        f'xmlns:r="{ns_r}"><sheets>'
+                        '<sheet name="Ledger_x000D_A" '
+                        'sheetId="1" r:id="rId1"/>'
+                        '<sheet name="Ledger_x000A_A" '
+                        'sheetId="2" r:id="rId2"/>'
+                        '</sheets></workbook>')
+            zf.writestr("xl/_rels/workbook.xml.rels",
+                        '<Relationships xmlns="http://schemas.'
+                        'openxmlformats.org/package/2006/'
+                        'relationships">'
+                        '<Relationship Id="rId1" Type="x" '
+                        'Target="worksheets/sheet1.xml"/>'
+                        '<Relationship Id="rId2" Type="x" '
+                        'Target="worksheets/sheet2.xml"/>'
+                        '</Relationships>')
+            for n in (1, 2):
+                zf.writestr(
+                    f"xl/worksheets/sheet{n}.xml",
+                    f'<worksheet xmlns="{ns_main}">'
+                    '<sheetData/></worksheet>')
+        try:
+            read_xlsx(td / "collide.xlsx")
+            check("xlsx decoded sheet-name collision refused",
+                  False)
+        except ValueError as e:
+            check("xlsx decoded sheet-name collision refused",
+                  "collide" in str(e))
+
+        # A pipe-less one-column Account header still gets the
+        # account-cell scan, and a heading with no blank line
+        # before it ends the table (following prose is not a
+        # table row).
+        check("pipe-less Account header blocked",
+              bool(egress_lint(
+                  "Account\n|---|\n9876543210\n", probe)))
+        check("table scan stops at heading block",
+              not egress_lint(
+                  "| Account | Amount |\n|---|---|\n"
+                  "| Payroll | 10 |\n## Orders\n"
+                  "Order 9876543210\n", probe))
 
         # A failed run invalidates the previous run's packet.
         stale = td / "outstale"
