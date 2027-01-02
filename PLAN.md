@@ -17,6 +17,7 @@ commit as the work itself**:
 - [ ] ns-3 · NER flag-only second detector (GLiNER) into entity review
 - [ ] ns-4 · Editable entity-list review with persisted corrections
 - [ ] ns-5 · Scanned-PDF path: OCR extract-only-recognized-text with digit sweep
+- [ ] ns-6 · v0.2 simplification (gated on the seeded selftest corpus): move selftest to `tests/`; normalize-then-match recognizers; single-source schema policy; egress-lint de-duplication (one collect path); header token-set classifier with value-checking of kept cells; optional openpyxl/pypdf fidelity behind the stdlib floor
 
 ## Open decisions
 

@@ -95,6 +95,17 @@ with something on your system:
 - No NER/model detection in the core: unknown names in prose rely on
   your deny-list plus your read of the packet.
 - No OCR: scanned PDFs stop the pipeline rather than guessing.
+- PDF font encodings: text under a custom font encoding or
+  ToUnicode mapping the extractor does not implement may extract
+  as gibberish and evade the recognizers. Prefer a text/CSV
+  export for such documents. Roadmap: a real layout/extraction
+  engine (Docling-class) replaces the minimal stdlib extractor.
+- PDF scope: shown stream text plus inline `/Alt`/`/ActualText`.
+  Indirect `/Alt` references, marked-content property lists,
+  and indirect stream `/Length` stop the pipeline (fail-closed)
+  rather than dropping text;
+  object-stream structure, XMP metadata, attachments, and
+  annotation contents are not extracted.
 - No variant joining beyond your deny-list, no interactive entity
   review, no encrypted vault, no fetch/send integrations.
 
