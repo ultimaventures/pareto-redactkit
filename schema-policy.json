@@ -1,0 +1,76 @@
+{
+  "_comment": "Column rules for CSV/XLSX. Drop wins, then keep, then placeholder. account_value_headers are kept for account names (Payroll), but a cell that is itself an account number is masked. Edit patterns to match your exports; defaults in redact.py apply to any key omitted.",
+  "drop_column_patterns": [
+    "\\bssns?\\b",
+    "social security",
+    "soc(ial)?\\.? sec",
+    "\\bitins?\\b",
+    "\\bfeins?\\b",
+    "\\beins?\\b",
+    "\\btins?\\b",
+    "taxpayer ?id",
+    "federal ?id",
+    "employer ?(ids?|identifi(cation|er)s?)\\b",
+    "\\bss ?#",
+    "\\btax ?(ids?|identifi(cation|er)s?)\\b",
+    "routing",
+    "bank accounts?",
+    "\\bbank accts?\\b",
+    "account\\s*(#|no\\.?\\s*\\d*\\b|numbers?\\s*\\d*\\b|num\\s*\\d*\\b)",
+    "\\bacct\\.?\\s*(#|no\\.?\\s*\\d*\\b|numbers?\\s*\\d*\\b|num\\s*\\d*\\b)",
+    "card\\s*(#|no\\.?\\s*\\d*\\b|numbers?\\s*\\d*\\b|num\\s*\\d*\\b)",
+    "credit cards?"
+  ],
+  "placeholder_columns": {
+    "PERSON": [
+      "\\bemployees?\\b",
+      "\\bstaff\\b",
+      "\\bworkers?\\b"
+    ],
+    "BUSINESS": [
+      "\\bvendors?\\b",
+      "\\bsuppliers?\\b",
+      "\\bpayees?\\b"
+    ],
+    "ENTITY": [
+      "\\bcustomers?\\b",
+      "\\bguests?\\b",
+      "\\bclients?\\b",
+      "\\bname\\b"
+    ],
+    "PHONE": [
+      "\\bphones?\\b",
+      "\\btelephones?\\b",
+      "\\bmobiles?\\b",
+      "\\bcells?\\b"
+    ],
+    "EMAIL": [
+      "\\be ?mails?\\b"
+    ]
+  },
+  "keep_column_patterns": [
+    "^account(?:\\s*\\((?:usd|eur|gbp|cad|aud|chf|jpy)\\)|\\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+    "account name",
+    "^acct(?:\\s*\\((?:usd|eur|gbp|cad|aud|chf|jpy)\\)|\\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+    "^checking account(?:\\s*\\((?:usd|eur|gbp|cad|aud|chf|jpy)\\)|\\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+    "^account id(?:\\s*\\((?:usd|eur|gbp|cad|aud|chf|jpy)\\)|\\s+(?:usd|eur|gbp|cad|aud|chf|jpy))?$",
+    "gl account",
+    "\\bamount\\b",
+    "\\bdate\\b",
+    "\\bbalance\\b",
+    "\\bdebit\\b",
+    "\\bcredit\\b",
+    "\\bmemo\\b",
+    "\\bdescription\\b",
+    "\\bcategory\\b",
+    "\\bclass\\b"
+  ],
+  "account_value_headers": [
+    "^account(?:\\s*\\(.*\\)|\\s+(?:[a-z]{2,4}|\\d+))?$",
+    "account name",
+    "^acct(?:\\s*\\(.*\\)|\\s+(?:[a-z]{2,4}|\\d+))?$",
+    "^checking account(?:\\s*\\(.*\\)|\\s+(?:[a-z]{2,4}|\\d+))?$",
+    "^account id(?:\\s*\\(.*\\)|\\s+(?:[a-z]{2,4}|\\d+))?$",
+    "gl account"
+  ]
+}
