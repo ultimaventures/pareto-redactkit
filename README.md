@@ -100,12 +100,15 @@ with something on your system:
   as gibberish and evade the recognizers. Prefer a text/CSV
   export for such documents. Roadmap: a real layout/extraction
   engine (Docling-class) replaces the minimal stdlib extractor.
-- PDF scope: shown stream text plus inline `/Alt`/`/ActualText`.
-  Indirect `/Alt` references, marked-content property lists,
-  and indirect stream `/Length` stop the pipeline (fail-closed)
-  rather than dropping text;
-  object-stream structure, XMP metadata, attachments, and
-  annotation contents are not extracted.
+- PDF scope: shown stream text plus inline `/Alt`/`/ActualText`
+  in content streams. Indirect `/Alt` references *in content
+  streams*, marked-content property lists, and indirect stream
+  `/Length` stop the pipeline (fail-closed) rather than dropping
+  text. Structure-tree alternate text (tagged-PDF `/StructElem`
+  `/Alt`, inline or indirect) is not extracted and may be
+  omitted from the packet, as are object-stream structure, XMP
+  metadata, attachments, and annotation contents — prefer a
+  text/CSV export when alternate text matters.
 - No variant joining beyond your deny-list, no interactive entity
   review, no encrypted vault, no fetch/send integrations.
 

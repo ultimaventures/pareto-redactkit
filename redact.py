@@ -2038,7 +2038,7 @@ def _pdf_stream_info(data, stream_start, lex_start=0):
                         rb"/H\s*\[\s*([0-9]+)\s+[0-9]+\s*\]",
                         first_dict)
             if hint and int(hint.group(1)) == head_start:
-                return info[0], True, info[2]
+                return info[0], True, info[2], False
             return info
     return None
 
@@ -2202,20 +2202,120 @@ def _pdf_parse_stream_dict(seg):
             filters = [fv[1:]]
         else:
             return None
-    non_text = (
-        pairs.get(b"Subtype") == b"/Image"
-        or pairs.get(b"Type") in (b"/XRef", b"/ObjStm",
-                                  b"/Metadata", b"/EmbeddedFile",
-                                  b"/CMap")
-        or pairs.get(b"Subtype") in (b"/XML", b"/Type1C",
-                                     b"/CIDFontType0C",
-                                     b"/OpenType")
-        or pairs.get(b"Type") in (b"/Halftone", b"/Sound")
-        or b"FunctionType" in pairs
-        or b"Length1" in pairs  # embedded font program
-        or b"Alternate" in pairs)  # ICC profile stream
+    # /Length1 (embedded font program) and /Alternate (ICC
+    # profile) are only hints, not proof: either key alone on a
+    # content/Form stream once suppressed shown text without
+    # inspection. An explicit /Subtype /Form is content and is
+    # never skipped for these keys; without a definitive
+    # non-text type the stream is ambiguous and the caller
+    # inspects the decoded payload before skipping it.
+    if pairs.get(b"Subtype") == b"/Form":
+        non_text, ambiguous = False, False
+    else:
+        non_text = (
+            pairs.get(b"Subtype") == b"/Image"
+            or pairs.get(b"Type") in (b"/XRef", b"/ObjStm",
+                                      b"/Metadata",
+                                      b"/EmbeddedFile",
+                                      b"/CMap")
+            or pairs.get(b"Subtype") in (b"/XML", b"/Type1C",
+                                         b"/CIDFontType0C",
+                                         b"/OpenType")
+            or pairs.get(b"Type") in (b"/Halftone", b"/Sound")
+            or b"FunctionType" in pairs)
+        ambiguous = (not non_text
+                     and (b"Length1" in pairs
+                          or b"Alternate" in pairs))
     length = pairs.get(b"Length")
-    return filters, non_text, length
+    return filters, non_text, length, ambiguous
+
+
+def _pdf_has_text_ops(raw):
+    """Shown-text operators / marked-content alternate text in
+    a decoded stream payload: a string or TJ array operand
+    followed by Tj/TJ/'/", or an /Alt /ActualText name. Used
+    to tell a genuine font/ICC payload from a content stream
+    wearing /Length1 or /Alternate keys."""
+    if re.search(rb"(?:\)|\]|>)\s*(?:Tj|TJ)(?![A-Za-z])"
+                 rb"|\)\s*['\"]", raw):
+        return True
+    return any(_pdf_name_decode(x) in (b"Alt", b"ActualText")
+               for x in re.findall(rb"/([^\s/<>[\](){}%]+)",
+                                   raw))
+
+
+def _pdf_identifier_values(text):
+    """Normalised identifier values recognizers would redact
+    or flag in text (exact spans plus label-attached shapes,
+    valid or near-miss)."""
+    spans = exact_spans(text) + [
+        (start, end) for _cls, _valid, _tier, start, end
+        in label_attached_matches(text)]
+    return {re.sub(r"[^0-9A-Za-z@.]", "", text[s:e]).lower()
+            for s, e in spans}
+
+
+def _pdf_join_operands(texts):
+    """Join shown-text operands with newlines, except where
+    that separation would split an identifier across operands
+    ("SSN 123-4" Tj "5-6789" Tj once shipped the SSN raw: a
+    bare newline is not an identifier separator). Positioning
+    between Tj operands is not tracked, so a boundary is only
+    tightened when a space- or empty-joined variant reveals
+    an identifier crossing that boundary which the newline
+    form misses — unrelated records keep their newline (deny
+    names still match across it as whitespace), and amounts
+    ending one record are not merged into the next."""
+    texts = [t for t in texts if t.strip()]
+    if not texts:
+        return ""
+    result = texts[0]
+    for idx in range(1, len(texts)):
+        nxt = texts[idx]
+        sep = "\n"
+        prev_char, next_char = result[-1:], nxt[:1]
+        # Cheap prefilter: a crossing identifier needs tight
+        # boundary characters and a digit/@ near the boundary
+        # on the left, a digit/@/. on the right. Word-to-word
+        # boundaries (names, prose) never pay for the check.
+        if (prev_char.isalnum() or prev_char in "@._-") and \
+                (next_char.isalnum() or next_char in "@._-") and \
+                re.search(r"[0-9@]", result[-24:]) and \
+                re.search(r"[0-9@.]", nxt[:24]):
+            left = result[-64:]
+            # Right contexts join following operands one at a
+            # time so an identifier split over three or more
+            # operands is recognised at its first boundary
+            # (each later boundary is then tightened in turn),
+            # without fusing the word operand after the final
+            # fragment onto the identifier and hiding it.
+            rights, joined = [], ""
+            for following in texts[idx:idx + 8]:
+                joined += following
+                rights.append(joined[:64])
+                if len(joined) >= 64:
+                    break
+            baselines = [_pdf_identifier_values(
+                left + "\n" + right) for right in rights]
+            for candidate in (" ", ""):
+                for right, baseline in zip(rights, baselines):
+                    variant = left + candidate + right
+                    spans = exact_spans(variant) + [
+                        (s, e) for _c, _v, _t, s, e
+                        in label_attached_matches(variant)]
+                    crossing = {
+                        re.sub(r"[^0-9A-Za-z@.]", "",
+                               variant[s:e]).lower()
+                        for s, e in spans
+                        if s < len(left)
+                        and e > len(left) + len(candidate)}
+                    if crossing - baseline:
+                        sep = candidate
+                        break
+                if sep != "\n":
+                    break
+        result += sep + nxt
+    return result
 
 
 def read_pdf_text(path):
@@ -2226,25 +2326,50 @@ def read_pdf_text(path):
         raise ValueError(f"{path.name}: not a PDF")
     texts = []
     prev_end = 0
-    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.S):
-        raw = m.group(1)
-        info = _pdf_stream_info(data, m.start(), prev_end)
-        prev_end = m.end()
+    # Stream extents come from verified /Length, not a regex
+    # up to "endstream": the regex required a newline before
+    # endstream, so a final stream ending "\r"-only or with no
+    # line ending was silently dropped (indirect-/Length
+    # streams included, which must stop), and an embedded
+    # "endstream" in a payload could swallow following
+    # content. Every stream keyword outside a consumed payload
+    # is visited; its payload is the /Length bytes after the
+    # stream EOL, and an endstream must follow within the
+    # historical ±2-byte generator tolerance.
+    while True:
+        m = re.search(rb"(?<!end)stream(?:\r\n|\r|\n)",
+                      data[prev_end:])
+        if m is None:
+            break
+        stream_start = prev_end + m.start()
+        payload_start = prev_end + m.end()
+        info = _pdf_stream_info(data, stream_start, prev_end)
         if info is None:
             raise ValueError(
                 f"{path.name}: PDF stream dictionary cannot "
                 "be parsed — extraction could be incomplete, "
                 "stopping instead of guessing")
-        filters, non_text, length = info
-        # Verify stream extent against /Length: regex extent
-        # alone lets an embedded "endstream" in a Length-
-        # delimited payload swallow following content.
-        if length is None or length == b"ref" or not length.isdigit():
+        filters, non_text, length, ambiguous = info
+        if length is None or length == b"ref" \
+                or not length.isdigit():
             raise ValueError(
                 f"{path.name}: PDF stream /Length is missing "
                 "or indirect — extent cannot be verified, "
                 "stopping instead of guessing")
-        if abs(len(raw) - int(length)) > 2:
+        raw = None
+        for extent in (int(length), int(length) - 1,
+                       int(length) + 1, int(length) - 2,
+                       int(length) + 2):
+            if extent < 0:
+                continue
+            end = payload_start + extent
+            tail = re.match(rb"(?:\r\n|\r|\n)?endstream",
+                            data[end:end + 12])
+            if tail:
+                raw = data[payload_start:end]
+                prev_end = end + tail.end()
+                break
+        if raw is None:
             raise ValueError(
                 f"{path.name}: PDF stream extent does not "
                 "match /Length — extraction could be "
@@ -2269,6 +2394,22 @@ def read_pdf_text(path):
                 f"{path.name}: unsupported PDF stream filter "
                 f"{filters[0].decode()} — extraction could be "
                 "incomplete, stopping instead of guessing")
+        elif ambiguous:
+            # Unfiltered /Length1 or /Alternate stream: shown
+            # text in the payload means content wearing font/
+            # ICC keys — extract it. No text operators means a
+            # genuine binary font/ICC payload — skip it. A
+            # payload that is really zlib despite no declared
+            # filter is inspected decompressed, so compression
+            # cannot hide the operators either.
+            if not _pdf_has_text_ops(raw):
+                try:
+                    decoded = zlib.decompress(raw)
+                except zlib.error:
+                    continue  # genuine binary font/ICC stream
+                if not _pdf_has_text_ops(decoded):
+                    continue
+                raw = decoded
         elif not (b"Tj" in raw or b"TJ" in raw or b"BT" in raw):
             try:
                 raw = zlib.decompress(raw)
@@ -2278,6 +2419,8 @@ def read_pdf_text(path):
                     "neither readable text nor a known non-text "
                     "payload — extraction could be incomplete, "
                     "stopping instead of guessing")
+        if ambiguous and not _pdf_has_text_ops(raw):
+            continue  # decoded font/ICC payload, no shown text
         # Literal and hexadecimal strings in Tj / TJ operators,
         # scanned token by token. A regex operand pattern cannot
         # match a literal containing balanced unescaped
@@ -2299,7 +2442,7 @@ def read_pdf_text(path):
                                     raw)):
             continue  # typeless ToUnicode CMap
         texts.extend(_pdf_text_operands(raw, path.name))
-    text = "\n".join(t for t in texts if t.strip())
+    text = _pdf_join_operands(texts)
     return text if len(text.strip()) >= 20 else None
 
 
@@ -2320,6 +2463,33 @@ def _pdf_literal_end(raw, i):
                 return i + 1
         i += 1
     return None
+
+
+def _pdf_tj_text(parts):
+    """Join TJ parts [(text, adjustment-before), ...]. A large
+    negative adjustment is a word gap (a space is ~250-333
+    thousandths of an em; kerning adjustments are far smaller,
+    so -100 separates the two) and becomes a space. A
+    letter<->digit part boundary also becomes a space whatever
+    the adjustment: label/value and value/word parts
+    ("SSN"|"123-45-6789", "123-45-6789"|"paid") must not fuse
+    into a token recognizer boundaries reject. Everything else
+    joins empty, so identifiers and words split across parts
+    at kerning adjustments stay whole."""
+    if not parts:
+        return ""
+    out = parts[0][0]
+    for text, adjustment in parts[1:]:
+        prev_char, next_char = out[-1:], text[:1]
+        if prev_char and next_char \
+                and not prev_char.isspace() \
+                and not next_char.isspace() and (
+                (adjustment is not None and adjustment <= -100)
+                or (prev_char.isalpha() and next_char.isdigit())
+                or (prev_char.isdigit() and next_char.isalpha())):
+            out += " "
+        out += text
+    return out
 
 
 def _pdf_text_operands(raw, name):
@@ -2401,14 +2571,23 @@ def _pdf_text_operands(raw, name):
             last_name = None
             i = end + 1
         elif c == 91 and not dict_depth:  # TJ array
-            parts = []
+            # Parts carry the positioning adjustment before
+            # them: TJ numbers (thousandths of an em, subtracted
+            # from the advance) are how generators encode word
+            # gaps, and ignoring them joined
+            # [(SSN)-250(123-45-6789)-250(paid)]TJ into
+            # "SSN123-45-6789paid", which no recognizer masks.
+            parts = []  # (text, adjustment before it or None)
+            adjustment = 0.0
             i += 1
             while i < n and raw[i] != 93:
                 if raw[i] == 40:
                     end = _pdf_literal_end(raw, i)
                     if end is None:
                         fail("unterminated PDF literal string")
-                    parts.append(_pdf_string(raw[i:end]))
+                    parts.append((_pdf_string(raw[i:end]),
+                                  adjustment if parts else None))
+                    adjustment = 0.0
                     i = end
                 elif raw[i] == 60 and raw[i:i + 2] != b"<<":
                     end = raw.find(b">", i)
@@ -2417,13 +2596,23 @@ def _pdf_text_operands(raw, name):
                     if not re.fullmatch(rb"[0-9A-Fa-f\s]*",
                                         raw[i + 1:end]):
                         fail("PDF hex string with non-hex content")
-                    parts.append(_pdf_string(raw[i:end + 1]))
+                    parts.append((_pdf_string(raw[i:end + 1]),
+                                  adjustment if parts else None))
+                    adjustment = 0.0
                     i = end + 1
                 elif raw[i] == 37:
                     ends = [x for x in (raw.find(b"\n", i),
                                         raw.find(b"\r", i))
                             if x != -1]
                     i = n if not ends else min(ends) + 1
+                elif raw[i] in b"0123456789+-.":
+                    m = re.match(rb"[+-]?[0-9]*\.?[0-9]+",
+                                 raw[i:])
+                    if m:
+                        adjustment += float(m.group())
+                        i += m.end()
+                    else:
+                        i += 1
                 else:
                     i += 1
             if i >= n:
@@ -2472,7 +2661,7 @@ def _pdf_text_operands(raw, name):
             if op == b"Tj" and isinstance(pending, str):
                 out.append(pending)
             elif op == b"TJ" and isinstance(pending, list):
-                out.append("".join(pending))
+                out.append(_pdf_tj_text(pending))
             else:
                 fail(f"PDF {op.decode()} operator without a "
                      "readable text operand")
@@ -3397,6 +3586,124 @@ def selftest():
         check("pdf dict values, begincmap text, Type1C skipped",
               "Chained filter paragraph" in pkt
               and "begincmap is just shown text" in pkt)
+
+        # --- CodeRabbit review of 0484112, one check each ---
+        def pdf1(dict_extra, payload,
+                 tail=b"\nendstream\nendobj\n%%EOF\n"):
+            return (b"%%PDF-1.4\n1 0 obj\n<< /Length %d "
+                    % len(payload) + dict_extra
+                    + b" >>\nstream\n" + payload + tail)
+
+        def pdf_packet(name, data):
+            (td / name).write_bytes(data)
+            run([td / name], td / ("out-" + name),
+                td / "deny-list.txt", td / "allow-list.txt",
+                None)
+            return (td / ("out-" + name) / "packet.md"
+                    ).read_text(encoding="utf-8")
+
+        # TJ positioning gaps are word boundaries: ignoring
+        # -250 joined label, SSN, and following word into one
+        # unmaskable token.
+        pkt = pdf_packet("tjgap.pdf", pdf1(b"",
+            b"BT [(SSN)-250(123-45-6789)-250"
+            b"(paid in full today)]TJ ET"))
+        check("pdf TJ gap reconstructs word boundaries",
+              "123-45-6789" not in pkt
+              and "paid in full today" in pkt)
+        # Kerning-size adjustments keep fragments joined, so
+        # an identifier split across TJ parts still masks.
+        pkt = pdf_packet("tjfrag.pdf", pdf1(b"",
+            b"BT [(Opening paragraph text for length )]TJ "
+            b"[(123-45-)(6789)]TJ "
+            b"[(Payroll total )10(99999 today)]TJ ET"))
+        check("pdf TJ kerning fragments stay joined",
+              "123-45-6789" not in pkt
+              and "Payroll total 99999" in pkt)
+        # An SSN split across two Tj operands masks; the
+        # newline join alone is not an identifier separator.
+        pkt = pdf_packet("tjsplit.pdf", pdf1(b"",
+            b"BT (Opening paragraph text for length) Tj "
+            b"(SSN 123-4) Tj (5-6789) Tj "
+            b"(Jane) Tj (Example approved the payroll) Tj "
+            b"(Total revenue 99999) Tj "
+            b"(2026 report paragraph here) Tj ET"))
+        check("pdf SSN split across Tj operands masked",
+              "123-45-6789" not in pkt
+              and "123-4" not in pkt)
+        check("pdf operand join keeps names and records apart",
+              "Jane" not in pkt and "PERSON_1" in pkt
+              and "99999" in pkt
+              and "2026 report paragraph" in pkt)
+        # /Length1 and /Alternate alone do not suppress shown
+        # text: explicit Form, and ambiguous streams whose
+        # payload carries text operators, are extracted.
+        shown = b"BT (Visible paragraph SSN 123-45-6789) Tj ET"
+        pkt = pdf_packet("formlen1.pdf", pdf1(
+            b"/Type /XObject /Subtype /Form /Length1 5",
+            shown))
+        check("pdf Form stream with /Length1 extracted",
+              "Visible paragraph" in pkt
+              and "123-45-6789" not in pkt)
+        pkt = pdf_packet("len1spoof.pdf",
+                         pdf1(b"/Length1 5", shown))
+        check("pdf /Length1 content stream not suppressed",
+              "Visible paragraph" in pkt
+              and "123-45-6789" not in pkt)
+        pkt = pdf_packet("altspoof.pdf",
+                         pdf1(b"/Alternate /DeviceRGB /N 3",
+                              shown))
+        check("pdf /Alternate content stream not suppressed",
+              "Visible paragraph" in pkt
+              and "123-45-6789" not in pkt)
+        # Genuine font/ICC payloads (flate or raw binary, no
+        # text operators) are still skipped, not extracted
+        # or stopped on.
+        font = zlib.compress(b"\x00\x01font program bytes " * 8)
+        icc = zlib.compress(b"\x00\x02icc profile bytes " * 8)
+        rawfont = b"\x00\x01\x02raw font program bytes here"
+        pkt = pdf_packet("genuine.pdf",
+            pdf1(b"", b"BT (Genuine streams paragraph text) "
+                       b"Tj ET")[:-len(b"%%EOF\n")]
+            + b"2 0 obj\n<< /Length1 999 /Length %d "
+              b"/Filter /FlateDecode >>\nstream\n" % len(font)
+            + font + b"\nendstream\nendobj\n"
+            + b"3 0 obj\n<< /Alternate /DeviceRGB /N 3 "
+              b"/Length %d /Filter /FlateDecode >>\nstream\n"
+              % len(icc)
+            + icc + b"\nendstream\nendobj\n"
+            + b"4 0 obj\n<< /Length1 999 /Length %d >>\n"
+              b"stream\n" % len(rawfont)
+            + rawfont + b"\nendstream\nendobj\n%%EOF\n")
+        check("pdf genuine font and ICC streams skipped",
+              "Genuine streams paragraph" in pkt)
+        # Stream endings: \r-only and no line ending before
+        # endstream are consumed via verified /Length, not
+        # silently dropped; indirect /Length still stops.
+        payload = b"BT (CR stream paragraph SSN 123-45-6789) Tj ET"
+        pkt = pdf_packet("crstream.pdf",
+            b"%%PDF-1.4\r1 0 obj\r<< /Length %d >>\rstream\r"
+            % len(payload) + payload
+            + b"\rendstream\rendobj\r%%EOF\r")
+        check("pdf CR-only stream endings extracted",
+              "CR stream paragraph" in pkt
+              and "123-45-6789" not in pkt)
+        pkt = pdf_packet("noeol.pdf", pdf1(b"", payload,
+            tail=b"endstream\nendobj\n%%EOF\n"))
+        check("pdf no line ending before endstream extracted",
+              "CR stream paragraph" in pkt
+              and "123-45-6789" not in pkt)
+        (td / "indlen.pdf").write_bytes(
+            b"%PDF-1.4\r1 0 obj\r<< /Length 5 0 R >>\rstream\r"
+            + payload + b"\rendstream\rendobj\r%%EOF\r")
+        try:
+            run([td / "indlen.pdf"], td / "outindlen",
+                td / "deny-list.txt", td / "allow-list.txt",
+                None)
+            check("pdf indirect /Length CR stream stops", False)
+        except ValueError as e:
+            check("pdf indirect /Length CR stream stops",
+                  "indirect" in str(e))
 
         (td / "plural.csv").write_text(
             "SSNs,Bank Acct,Customers,Employees,E-mail,Account,"
