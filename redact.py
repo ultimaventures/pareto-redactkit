@@ -2168,16 +2168,17 @@ def egress_lint(packet, state):
             # blank line before it): an ATX heading, fence,
             # blockquote, or thematic break means following
             # prose is not another Account cell. A fence must
-            # be a complete opener (backtick fence info string
-            # holds no backtick, tilde fence none of its own
-            # marker) with no pipe: an inline-code cell such
+            # be a complete opener with no pipe (a backtick
+            # fence info string holds no backtick; a tilde
+            # fence info string may hold tildes, as in
+            # "~~~python~test"): an inline-code cell such
             # as "```note``` | x" is a table row, and treating
             # its prefix as a fence let the next row's account
             # number escape the scan.
             stripped = row_line.strip()
             if not stripped or re.match(
                     r"#{1,6}(?:\s|$)|"
-                    r"(?:`{3,}[^`|]*|~{3,}[^~|]*)\s*$|>|"
+                    r"(?:`{3,}[^`|]*|~{3,}[^|]*)\s*$|>|"
                     r"(?:-{3,}|\*{3,}|_{3,})\s*$", stripped):
                 break
             cells = md_cells(row_line)
@@ -4987,6 +4988,14 @@ def selftest():
                   "| Account | Amount |\n|---|---|\n"
                   "| Payroll | 10 |\n```a|b\n"
                   "9876543210\n", probe)))
+        # A tilde fence info string may contain tildes, so
+        # "~~~python~test" is a genuine fence opener ending
+        # the table; the order reference after it is prose.
+        check("tilde-info fence ends table scan",
+              not egress_lint(
+                  "Account | Note\n--- | ---\n"
+                  "Payroll | ok\n~~~python~test\n"
+                  "Order 9876543210\n~~~\n", probe))
 
         # A failed run invalidates the previous run's packet.
         stale = td / "outstale"
