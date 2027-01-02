@@ -2129,7 +2129,13 @@ def egress_lint(packet, state):
         return [c.strip().replace("\\|", "|") for c in
                 re.split(r"(?<!\\)\|", body)]
 
-    lines = packet.splitlines()
+    # Only CR, LF, and CRLF are markdown line endings:
+    # splitlines() also splits on U+2028/U+2029/U+0085,
+    # vertical tab, form feed, and U+001C-U+001E, so a
+    # separator inside a table row shifted the Account
+    # column or created a blank line that ended the scan
+    # before a bare account number.
+    lines = re.split(r"\r\n|\r|\n", packet)
     for i, line in enumerate(lines[:-1]):
         # Outer pipes are optional in GFM tables: a pipe-less
         # header/separator pair is the same table, and matching
@@ -5027,6 +5033,33 @@ def selftest():
                   "9876543210 | y\n", probe)
                   for block in ("##\u00a0Orders",
                                 "---\u00a0")))
+
+        # Only CR/LF/CRLF end a markdown line, so a Unicode
+        # line/paragraph separator (or VT/FF/FS) inside a
+        # cell, at the end of a row, or before a heading
+        # does not split the row or end the scan; the bare
+        # account number still blocks. CR and CRLF endings
+        # still parse as table lines.
+        check("unicode separator does not split table row",
+              all(egress_lint(
+                  "Note | Account\n--- | ---\n"
+                  "ab |" + sep + "9876543210\n", probe)
+                  for sep in ("\u2028", "\u2029", "\u0085",
+                              "\x0b", "\x0c", "\x1c"))
+              and bool(egress_lint(
+                  "Account | Note\n--- | ---\n"
+                  "Payroll | ok\u2028\n"
+                  "9876543210 | y\n", probe))
+              and bool(egress_lint(
+                  "Account | Note\n--- | ---\n"
+                  "Payroll | ok\n\u2028## Orders\n"
+                  "9876543210 | y\n", probe))
+              and bool(egress_lint(
+                  "Account | Note\r\n--- | ---\r\n"
+                  "9876543210 | y\r\n", probe))
+              and bool(egress_lint(
+                  "Account | Note\r--- | ---\r"
+                  "9876543210 | y\r", probe)))
 
         # A failed run invalidates the previous run's packet.
         stale = td / "outstale"
