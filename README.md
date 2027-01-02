@@ -36,7 +36,7 @@ python3 redact.py selftest   # seeded verification, run first
    `deny-list.local.txt`. Never put real names in the tracked
    `deny-list.txt` — a routine `git add .` would commit them. The
    tool refuses to run if the deny-list file is missing.
-2. Drop exports in `inbox/` (CSV/XLSX/TXT/MD, text-layer PDF), or
+2. Drop exports in `inbox/` (CSV/XLSX/TXT/MD — no PDF in v0.1, see below), or
    pass paths: `python3 redact.py path/to/export.csv`
 3. Read `out/report.md`, then `out/packet.md` — the exact bytes that
    would leave your machine.
@@ -51,7 +51,7 @@ python3 redact.py examples/invoice.csv examples/memo.txt \
 ```
 
 Exit codes: `0` packet passed egress lint · `2` lint blocked
-(packet marked DO NOT SEND) · `1` input error / scanned-PDF stop.
+(packet marked DO NOT SEND) · `1` input error (including PDF refusal).
 
 ### Optional short command (alias / symlink)
 
@@ -94,28 +94,24 @@ with something on your system:
 
 - No NER/model detection in the core: unknown names in prose rely on
   your deny-list plus your read of the packet.
-- No OCR: scanned PDFs stop the pipeline rather than guessing.
-- PDF font encodings: text under a custom font encoding or
-  ToUnicode mapping the extractor does not implement may extract
-  as gibberish and evade the recognizers. Prefer a text/CSV
-  export for such documents. Roadmap: a real layout/extraction
-  engine (Docling-class) replaces the minimal stdlib extractor.
-- PDF scope: shown stream text plus inline `/Alt`/`/ActualText`
-  in content streams. Indirect `/Alt` references *in content
-  streams*, marked-content property lists, and indirect stream
-  `/Length` stop the pipeline (fail-closed) rather than dropping
-  text. Structure-tree alternate text (tagged-PDF `/StructElem`
-  `/Alt`, inline or indirect) is not extracted and may be
-  omitted from the packet, as are object-stream structure, XMP
-  metadata, attachments, and annotation contents — prefer a
-  text/CSV export when alternate text matters.
+- **No PDF ingestion in v0.1.** PDFs are refused outright
+  (fail-closed, before anything is processed — a mixed inbox
+  never yields a partial packet). The earlier hand-rolled
+  extractor could silently drop or split text, and a redaction
+  tool must refuse rather than guess. Workaround: export
+  text/CSV from the source system, or convert the PDF
+  externally (e.g. `pdftotext`) and redact the resulting text —
+  extraction quality then comes from a mature converter, and
+  RedactKit does the redaction. PDF support returns in v0.2 on
+  a real extraction engine (Docling-class), with OCR for
+  scanned documents.
 - No variant joining beyond your deny-list, no interactive entity
   review, no encrypted vault, no fetch/send integrations.
 
-Roadmap: human-recipient mode (mask all but last four for email
-attachments like tax returns and pay stubs), OCR + layout for
-scanned documents, flag-only NER second detector, editable entity
-review. Each lands only with seeded tests proving recall.
+Roadmap: v0.2 PDF ingestion on a Docling-class engine (incl.
+OCR + layout for scanned documents), human-recipient mode (mask
+all but last four for email attachments like tax returns and
+pay stubs), flag-only NER second detector, editable entity review. Each lands only with seeded tests proving recall.
 
 ## License
 

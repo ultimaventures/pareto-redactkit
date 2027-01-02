@@ -10,7 +10,9 @@ No network calls. Presidio is optional, off by default, flag-only
 (--presidio); the core never requires it.
 
 Exit codes: 0 = packet passed lint; 2 = egress lint blocked (packet
-marked DO NOT SEND); 1 = usage/input error (incl. scanned PDF stop).
+marked DO NOT SEND); 1 = usage/input error (incl. PDF refusal: no PDF ingestion
+in v0.1 — export text/CSV or convert externally; a real
+extraction engine is v0.2).
 """
 import argparse
 import csv
@@ -19,7 +21,6 @@ import json
 import re
 import sys
 import zipfile
-import zlib
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -1954,819 +1955,6 @@ def read_xlsx(path):
         return sheets
 
 
-def _pdf_name_decode(raw):
-    """PDF name bytes with #xx hex escapes decoded."""
-    return re.sub(rb"#([0-9A-Fa-f]{2})",
-                  lambda m: bytes([int(m.group(1), 16)]), raw)
-
-
-def _pdf_stream_info(data, stream_start, lex_start=0):
-    """(filters, is_non_text) from the stream's outer dictionary,
-    lexed with dict-depth/string/comment awareness so nested
-    dicts, strings, or comments cannot spoof classification or
-    hide /Filter. Returns None when the dictionary cannot be
-    located/parsed — caller stops rather than guessing."""
-    win = lex_start  # verified boundary: prev stream end
-    # Collect object heads outside strings/comments in one lex
-    # pass, so fake heads embedded in either cannot spoof
-    # classification (and candidate count stays real).
-    heads = []
-    i = win
-    while i < stream_start:
-        c = data[i]
-        if c == 37:
-            ends = [x for x in (data.find(b"\n", i),
-                                data.find(b"\r", i))
-                    if x != -1 and x < stream_start]
-            i = stream_start if not ends else min(ends) + 1
-            continue
-        if c == 40:
-            end = _pdf_literal_end(data, i)
-            i = stream_start if end is None else end
-            continue
-        m = (re.compile(rb"[0-9]+\s+[0-9]+\s+obj\b")
-             .match(data, i, stream_start)
-             if data[i] in b"0123456789" else None)
-        if m and (i == 0 or data[i - 1] in b" \t\r\n\x00\x0c"):
-            heads.append(i)
-            i = m.end()
-            continue
-        i += 1
-    for head_start in heads:
-        if stream_start - head_start > 65536:
-            continue
-        info = _pdf_parse_stream_dict(
-            data[head_start:stream_start])
-        if info is not None:
-            hdr = bytearray(data[:8192])
-            j = 0
-            while j < len(hdr):
-                if hdr[j] == 37:
-                    ends = [x for x in (hdr.find(b"\n", j),
-                                        hdr.find(b"\r", j))
-                            if x != -1]
-                    e = len(hdr) if not ends else min(ends)
-                    hdr[j:e] = b" " * (e - j)
-                    j = e
-                elif hdr[j] == 40:
-                    e = _pdf_literal_end(bytes(hdr), j)
-                    e = len(hdr) if e is None else e
-                    hdr[j:e] = b" " * (e - j)
-                    j = e
-                else:
-                    j += 1
-            hint = None
-            dstart = hdr.find(b"<<")
-            if dstart != -1:
-                depth, j = 0, dstart
-                while j < len(hdr) - 1:
-                    if hdr[j:j + 2] == b"<<":
-                        depth += 1
-                        j += 2
-                        continue
-                    if hdr[j:j + 2] == b">>":
-                        depth -= 1
-                        j += 2
-                        if depth == 0:
-                            break
-                        continue
-                    j += 1
-                first_dict = bytes(hdr[dstart:j])
-                if re.search(rb"/Linearized\s+[0-9]",
-                             first_dict):
-                    hint = re.search(
-                        rb"/H\s*\[\s*([0-9]+)\s+[0-9]+\s*\]",
-                        first_dict)
-            if hint and int(hint.group(1)) == head_start:
-                return info[0], True, info[2], False
-            return info
-    return None
-
-
-def _pdf_parse_stream_dict(seg):
-    # Find the dictionary, skipping comments and strings.
-    i, n = 0, len(seg)
-    start = None
-    while i < n:
-        if seg[i] == 37:
-            ends = [x for x in (seg.find(b"\n", i),
-                                seg.find(b"\r", i)) if x != -1]
-            i = n if not ends else min(ends) + 1
-            continue
-        if seg[i] == 40:
-            end = _pdf_literal_end(seg, i)
-            if end is None:
-                return None
-            i = end
-            continue
-        if seg[i:i + 2] == b"<<":
-            start = i
-            break
-        i += 1
-    if start is None:
-        return None
-    pairs = {}
-    i, n, depth = start, len(seg), 0
-    key = None
-    while i < n:
-        if seg[i:i + 2] == b"<<":
-            if depth == 1 and key is not None:
-                if key in pairs:
-                    return None
-                pairs[key] = b"dict"
-                key = None
-            depth += 1
-            i += 2
-            continue
-        if seg[i:i + 2] == b">>":
-            depth -= 1
-            i += 2
-            if depth == 0:
-                break
-            continue
-        c = seg[i]
-        if c == 37:  # comment
-            nl = seg.find(b"\n", i)
-            cr = seg.find(b"\r", i)
-            ends = [x for x in (nl, cr) if x != -1]
-            i = n if not ends else min(ends) + 1
-            continue
-        if c == 40:  # literal string: skip balanced
-            end = _pdf_literal_end(seg, i)
-            if end is None:
-                return None
-            if depth == 1 and key is not None:
-                if key in pairs:
-                    return None
-                pairs[key] = b"string"
-                key = None
-            i = end
-            continue
-        if depth == 1 and c == 60 and seg[i:i + 2] != b"<<":
-            end = seg.find(b">", i)
-            if end == -1:
-                return None
-            if key is not None:
-                if key in pairs:
-                    return None
-                pairs[key] = b"string"
-                key = None
-            i = end + 1
-            continue
-        if depth == 1 and c == 47:  # /Name at outer level
-            j = i + 1
-            while j < n and seg[j] not in b" \t\r\n\x00\x0c()<>[]{}/%":
-                j += 1
-            name = _pdf_name_decode(seg[i + 1:j])
-            if key is None:
-                if name in pairs:
-                    return None  # duplicate key: ambiguous dict
-                key = name
-            else:
-                pairs[key] = b"/" + name
-                key = None
-            i = j
-            continue
-        if depth == 1 and c == 91:  # array value, balanced
-            j, adepth = i, 0
-            while j < n:
-                if seg[j] == 37:
-                    ends = [x for x in (seg.find(b"\n", j),
-                                        seg.find(b"\r", j))
-                            if x != -1]
-                    j = n if not ends else min(ends) + 1
-                    continue
-                if seg[j] == 40:
-                    e2 = _pdf_literal_end(seg, j)
-                    if e2 is None:
-                        return None
-                    j = e2
-                    continue
-                if seg[j] == 91:
-                    adepth += 1
-                elif seg[j] == 93:
-                    adepth -= 1
-                    if adepth == 0:
-                        break
-                j += 1
-            if j >= n:
-                return None
-            if key is not None:
-                if key in pairs:
-                    return None
-                pairs[key] = seg[i:j + 1]
-                key = None
-            i = j + 1
-            continue
-        if depth == 1 and (c in b"0123456789" or c in b"+-."):
-            m = re.match(rb"[+-]?[0-9]*\.?[0-9]+"
-                         rb"(\s+[0-9]+\s+R)?", seg[i:])
-            if m:
-                if key is not None:
-                    if key in pairs:
-                        return None
-                    pairs[key] = (b"ref" if m.group(1)
-                                  else m.group(0))
-                    key = None
-                i += m.end()
-                continue
-        if depth == 1 and key is not None:
-            m = re.match(rb"(?:true|false|null)\b", seg[i:])
-            if m:
-                if key in pairs:
-                    return None
-                pairs[key] = m.group(0)
-                key = None
-                i += m.end()
-                continue
-        i += 1
-    if depth != 0:
-        return None
-    rest = re.sub(rb"%[^\r\n]*(?:\r\n|\r|\n)", b"",
-                  seg[i:]).strip()
-    if rest not in (b"", b"stream"):
-        return None  # dict does not end at this stream
-    filters = []
-    fv = pairs.get(b"Filter")
-    if fv is not None:
-        if fv == b"ref":
-            return None  # indirect filter: cannot verify decoding
-        if fv.startswith(b"["):
-            inner = re.sub(rb"%[^\r\n]*", b"", fv[1:-1]).strip()
-            names = re.findall(rb"/([^\s/\[\]<>]+)", inner)
-            rest = re.sub(rb"/[^\s/\[\]<>]+", b"", inner).strip()
-            if rest:
-                return None
-            filters = [_pdf_name_decode(x) for x in names]
-        elif fv.startswith(b"/"):
-            filters = [fv[1:]]
-        else:
-            return None
-    # /Length1 (embedded font program) and /Alternate (ICC
-    # profile) are only hints, not proof: either key alone on a
-    # content/Form stream once suppressed shown text without
-    # inspection. An explicit /Subtype /Form is content and is
-    # never skipped for these keys; without a definitive
-    # non-text type the stream is ambiguous and the caller
-    # inspects the decoded payload before skipping it.
-    if pairs.get(b"Subtype") == b"/Form":
-        non_text, ambiguous = False, False
-    else:
-        non_text = (
-            pairs.get(b"Subtype") == b"/Image"
-            or pairs.get(b"Type") in (b"/XRef", b"/ObjStm",
-                                      b"/Metadata",
-                                      b"/EmbeddedFile",
-                                      b"/CMap")
-            or pairs.get(b"Subtype") in (b"/XML", b"/Type1C",
-                                         b"/CIDFontType0C",
-                                         b"/OpenType")
-            or pairs.get(b"Type") in (b"/Halftone", b"/Sound")
-            or b"FunctionType" in pairs)
-        ambiguous = (not non_text
-                     and (b"Length1" in pairs
-                          or b"Alternate" in pairs))
-    length = pairs.get(b"Length")
-    return filters, non_text, length, ambiguous
-
-
-def _pdf_has_text_ops(raw):
-    """Shown-text operators / marked-content alternate text in
-    a decoded stream payload: a string or TJ array operand
-    followed by Tj/TJ/'/", or an /Alt /ActualText name. Used
-    to tell a genuine font/ICC payload from a content stream
-    wearing /Length1 or /Alternate keys."""
-    if re.search(rb"(?:\)|\]|>)\s*(?:Tj|TJ)(?![A-Za-z])"
-                 rb"|\)\s*['\"]", raw):
-        return True
-    return any(_pdf_name_decode(x) in (b"Alt", b"ActualText")
-               for x in re.findall(rb"/([^\s/<>[\](){}%]+)",
-                                   raw))
-
-
-def _pdf_identifier_values(text):
-    """Normalised identifier values recognizers would redact
-    or flag in text (exact spans plus label-attached shapes,
-    valid or near-miss)."""
-    spans = exact_spans(text) + [
-        (start, end) for _cls, _valid, _tier, start, end
-        in label_attached_matches(text)]
-    return {re.sub(r"[^0-9A-Za-z@.]", "", text[s:e]).lower()
-            for s, e in spans}
-
-
-def _pdf_join_operands(texts):
-    """Join shown-text operands with newlines, except where
-    that separation would split an identifier across operands
-    ("SSN 123-4" Tj "5-6789" Tj once shipped the SSN raw: a
-    bare newline is not an identifier separator). Positioning
-    between Tj operands is not tracked, so a boundary is only
-    tightened when a space- or empty-joined variant reveals
-    an identifier crossing that boundary which the newline
-    form misses — unrelated records keep their newline (deny
-    names still match across it as whitespace), and amounts
-    ending one record are not merged into the next."""
-    texts = [t for t in texts if t.strip()]
-    if not texts:
-        return ""
-    result = texts[0]
-    for idx in range(1, len(texts)):
-        nxt = texts[idx]
-        sep = "\n"
-        prev_char, next_char = result[-1:], nxt[:1]
-        # Cheap prefilter: a crossing identifier needs tight
-        # boundary characters and a digit/@ near the boundary
-        # on the left, a digit/@/. on the right. Word-to-word
-        # boundaries (names, prose) never pay for the check.
-        if (prev_char.isalnum() or prev_char in "@._-") and \
-                (next_char.isalnum() or next_char in "@._-") and \
-                re.search(r"[0-9@]", result[-24:]) and \
-                re.search(r"[0-9@.]", nxt[:24]):
-            left = result[-64:]
-            # Right contexts join following operands one at a
-            # time so an identifier split over three or more
-            # operands is recognised at its first boundary
-            # (each later boundary is then tightened in turn),
-            # without fusing the word operand after the final
-            # fragment onto the identifier and hiding it.
-            rights, joined = [], ""
-            for following in texts[idx:idx + 8]:
-                joined += following
-                rights.append(joined[:64])
-                if len(joined) >= 64:
-                    break
-            baselines = [_pdf_identifier_values(
-                left + "\n" + right) for right in rights]
-            for candidate in (" ", ""):
-                for right, baseline in zip(rights, baselines):
-                    variant = left + candidate + right
-                    spans = exact_spans(variant) + [
-                        (s, e) for _c, _v, _t, s, e
-                        in label_attached_matches(variant)]
-                    crossing = {
-                        re.sub(r"[^0-9A-Za-z@.]", "",
-                               variant[s:e]).lower()
-                        for s, e in spans
-                        if s < len(left)
-                        and e > len(left) + len(candidate)}
-                    if crossing - baseline:
-                        sep = candidate
-                        break
-                if sep != "\n":
-                    break
-        result += sep + nxt
-    return result
-
-
-def read_pdf_text(path):
-    """Minimal stdlib text-layer extraction (FlateDecode + Tj/TJ).
-    Returns text, or None if no text layer (scanned) -> caller stops."""
-    data = path.read_bytes()
-    if not data.startswith(b"%PDF"):
-        raise ValueError(f"{path.name}: not a PDF")
-    texts = []
-    prev_end = 0
-    # Stream extents come from verified /Length, not a regex
-    # up to "endstream": the regex required a newline before
-    # endstream, so a final stream ending "\r"-only or with no
-    # line ending was silently dropped (indirect-/Length
-    # streams included, which must stop), and an embedded
-    # "endstream" in a payload could swallow following
-    # content. Every stream keyword outside a consumed payload
-    # is visited; its payload is the /Length bytes after the
-    # stream EOL, and an endstream must follow within the
-    # historical ±2-byte generator tolerance.
-    while True:
-        m = re.search(rb"(?<!end)stream(?:\r\n|\r|\n)",
-                      data[prev_end:])
-        if m is None:
-            break
-        stream_start = prev_end + m.start()
-        payload_start = prev_end + m.end()
-        info = _pdf_stream_info(data, stream_start, prev_end)
-        if info is None:
-            raise ValueError(
-                f"{path.name}: PDF stream dictionary cannot "
-                "be parsed — extraction could be incomplete, "
-                "stopping instead of guessing")
-        filters, non_text, length, ambiguous = info
-        if length is None or length == b"ref" \
-                or not length.isdigit():
-            raise ValueError(
-                f"{path.name}: PDF stream /Length is missing "
-                "or indirect — extent cannot be verified, "
-                "stopping instead of guessing")
-        raw = None
-        for extent in (int(length), int(length) - 1,
-                       int(length) + 1, int(length) - 2,
-                       int(length) + 2):
-            if extent < 0:
-                continue
-            end = payload_start + extent
-            tail = re.match(rb"(?:\r\n|\r|\n)?endstream",
-                            data[end:end + 12])
-            if tail:
-                raw = data[payload_start:end]
-                prev_end = end + tail.end()
-                break
-        if raw is None:
-            raise ValueError(
-                f"{path.name}: PDF stream extent does not "
-                "match /Length — extraction could be "
-                "incomplete, stopping instead of guessing")
-        if non_text:
-            continue  # image/font/metadata/xref: no shown text
-        if filters == [b"FlateDecode"]:
-            try:
-                raw = zlib.decompress(raw)
-            except zlib.error:
-                raise ValueError(
-                    f"{path.name}: a FlateDecode stream failed to "
-                    "decompress — extraction would be incomplete, "
-                    "stopping instead of guessing")
-        elif filters:
-            # Any other filter, alone or chained with FlateDecode
-            # (e.g. [/FlateDecode /ASCII85Decode]), means we
-            # cannot fully decode the stream; decompressing one
-            # layer and reading the rest as content silently
-            # drops text.
-            raise ValueError(
-                f"{path.name}: unsupported PDF stream filter "
-                f"{filters[0].decode()} — extraction could be "
-                "incomplete, stopping instead of guessing")
-        elif ambiguous:
-            # Unfiltered /Length1 or /Alternate stream: shown
-            # text in the payload means content wearing font/
-            # ICC keys — extract it. No text operators means a
-            # genuine binary font/ICC payload — skip it. A
-            # payload that is really zlib despite no declared
-            # filter is inspected decompressed, so compression
-            # cannot hide the operators either.
-            if not _pdf_has_text_ops(raw):
-                try:
-                    decoded = zlib.decompress(raw)
-                except zlib.error:
-                    continue  # genuine binary font/ICC stream
-                if not _pdf_has_text_ops(decoded):
-                    continue
-                raw = decoded
-        elif not (b"Tj" in raw or b"TJ" in raw or b"BT" in raw):
-            try:
-                raw = zlib.decompress(raw)
-            except zlib.error:
-                raise ValueError(
-                    f"{path.name}: an unfiltered PDF stream is "
-                    "neither readable text nor a known non-text "
-                    "payload — extraction could be incomplete, "
-                    "stopping instead of guessing")
-        if ambiguous and not _pdf_has_text_ops(raw):
-            continue  # decoded font/ICC payload, no shown text
-        # Literal and hexadecimal strings in Tj / TJ operators,
-        # scanned token by token. A regex operand pattern cannot
-        # match a literal containing balanced unescaped
-        # parentheses — valid, common PDF ("Total (net)
-        # revenue…") — and silently dropped that text while
-        # other paragraphs cleared the length floor. The scanner
-        # balances parentheses (escapes honoured) and fails
-        # closed on a text operator whose operand it could not
-        # consume, rather than shipping incomplete text.
-        head = raw[:2048].lstrip()
-        if ((head.startswith(b"/CIDInit")
-                and b"findresource" in head
-                and b"begincmap" in head) or (
-                head.startswith(b"begincmap")
-                and b"endcmap" in raw)) and not re.search(
-                rb"\b(?:Tj|TJ)\b|['\"]", raw) and not any(
-                _pdf_name_decode(x) in (b"Alt", b"ActualText")
-                for x in re.findall(rb"/([^\s/<>\[\](){}%]+)",
-                                    raw)):
-            continue  # typeless ToUnicode CMap
-        texts.extend(_pdf_text_operands(raw, path.name))
-    text = _pdf_join_operands(texts)
-    return text if len(text.strip()) >= 20 else None
-
-
-def _pdf_literal_end(raw, i):
-    """Index just past the literal string starting at raw[i]=='(',
-    balancing unescaped nested parentheses; None if unterminated."""
-    depth = 0
-    while i < len(raw):
-        c = raw[i]
-        if c == 92:  # backslash escapes the next byte
-            i += 2
-            continue
-        if c == 40:
-            depth += 1
-        elif c == 41:
-            depth -= 1
-            if depth == 0:
-                return i + 1
-        i += 1
-    return None
-
-
-def _pdf_tj_text(parts):
-    """Join TJ parts [(text, adjustment-before), ...]. A large
-    negative adjustment is a word gap (a space is ~250-333
-    thousandths of an em; kerning adjustments are far smaller,
-    so -100 separates the two) and becomes a space. A
-    letter<->digit part boundary also becomes a space whatever
-    the adjustment: label/value and value/word parts
-    ("SSN"|"123-45-6789", "123-45-6789"|"paid") must not fuse
-    into a token recognizer boundaries reject. Everything else
-    joins empty, so identifiers and words split across parts
-    at kerning adjustments stay whole."""
-    if not parts:
-        return ""
-    out = parts[0][0]
-    for text, adjustment in parts[1:]:
-        prev_char, next_char = out[-1:], text[:1]
-        if prev_char and next_char \
-                and not prev_char.isspace() \
-                and not next_char.isspace() and (
-                (adjustment is not None and adjustment <= -100)
-                or (prev_char.isalpha() and next_char.isdigit())
-                or (prev_char.isdigit() and next_char.isalpha())):
-            out += " "
-        out += text
-    return out
-
-
-def _pdf_text_operands(raw, name):
-    """Text shown by Tj / ' / \" / TJ operators in one content
-    stream, plus /Alt and /ActualText marked-content strings
-    (what copy/accessibility extraction yields). Raises on a
-    text operator with no consumable operand, or a string
-    operand overwritten unconsumed — extraction would be
-    incomplete either way."""
-    def fail(what):
-        raise ValueError(
-            f"{name}: {what} — extraction would be incomplete, "
-            "stopping instead of guessing")
-
-    out = []
-    i, n = 0, len(raw)
-    pending = None
-    dict_depth = 0
-    last_name = None
-    prev_operand = None  # 'name' | 'dict' | 'other'
-
-    def set_pending(value):
-        nonlocal pending
-        if pending == []:
-            pending = None  # dash/empty array, not text
-        if pending is not None:
-            fail("PDF text operand overwritten before use")
-        pending = value
-
-    while i < n:
-        c = raw[i]
-        prev_ok = i == 0 or raw[i - 1] in b" \t\r\n\x00\x0c()<>[]{}/%"
-        if c == 37:  # comment to end of line (CR or LF)
-            ends = [x for x in (raw.find(b"\n", i),
-                                raw.find(b"\r", i)) if x != -1]
-            i = n if not ends else min(ends) + 1
-        elif raw[i:i + 2] == b"<<":
-            dict_depth += 1
-            i += 2
-        elif raw[i:i + 2] == b">>":
-            dict_depth = max(0, dict_depth - 1)
-            last_name = None
-            if dict_depth == 0:
-                prev_operand = 'dict'
-            i += 2
-        elif c == 47:  # /Name token
-            j = i + 1
-            while j < n and raw[j] not in b" \t\r\n\x00\x0c()<>[]{}/%":
-                j += 1
-            last_name = _pdf_name_decode(raw[i + 1:j])
-            if not dict_depth:
-                prev_operand = 'name'
-            i = j
-        elif c == 40:  # literal string
-            end = _pdf_literal_end(raw, i)
-            if end is None:
-                fail("unterminated PDF literal string")
-            value = _pdf_string(raw[i:end])
-            if dict_depth:
-                if last_name in (b"Alt", b"ActualText"):
-                    out.append(value)
-            else:
-                set_pending(value)
-            last_name = None
-            i = end
-        elif c == 60:  # hex string
-            end = raw.find(b">", i)
-            if end == -1:
-                fail("unterminated PDF hex string")
-            body = raw[i + 1:end]
-            if not re.fullmatch(rb"[0-9A-Fa-f\s]*", body):
-                fail("PDF hex string with non-hex content")
-            value = _pdf_string(raw[i:end + 1])
-            if dict_depth:
-                if last_name in (b"Alt", b"ActualText"):
-                    out.append(value)
-            else:
-                set_pending(value)
-            last_name = None
-            i = end + 1
-        elif c == 91 and not dict_depth:  # TJ array
-            # Parts carry the positioning adjustment before
-            # them: TJ numbers (thousandths of an em, subtracted
-            # from the advance) are how generators encode word
-            # gaps, and ignoring them joined
-            # [(SSN)-250(123-45-6789)-250(paid)]TJ into
-            # "SSN123-45-6789paid", which no recognizer masks.
-            parts = []  # (text, adjustment before it or None)
-            adjustment = 0.0
-            i += 1
-            while i < n and raw[i] != 93:
-                if raw[i] == 40:
-                    end = _pdf_literal_end(raw, i)
-                    if end is None:
-                        fail("unterminated PDF literal string")
-                    parts.append((_pdf_string(raw[i:end]),
-                                  adjustment if parts else None))
-                    adjustment = 0.0
-                    i = end
-                elif raw[i] == 60 and raw[i:i + 2] != b"<<":
-                    end = raw.find(b">", i)
-                    if end == -1:
-                        fail("unterminated PDF hex string")
-                    if not re.fullmatch(rb"[0-9A-Fa-f\s]*",
-                                        raw[i + 1:end]):
-                        fail("PDF hex string with non-hex content")
-                    parts.append((_pdf_string(raw[i:end + 1]),
-                                  adjustment if parts else None))
-                    adjustment = 0.0
-                    i = end + 1
-                elif raw[i] == 37:
-                    ends = [x for x in (raw.find(b"\n", i),
-                                        raw.find(b"\r", i))
-                            if x != -1]
-                    i = n if not ends else min(ends) + 1
-                elif raw[i] in b"0123456789+-.":
-                    m = re.match(rb"[+-]?[0-9]*\.?[0-9]+",
-                                 raw[i:])
-                    if m:
-                        adjustment += float(m.group())
-                        i += m.end()
-                    else:
-                        i += 1
-                else:
-                    i += 1
-            if i >= n:
-                fail("unterminated PDF TJ array")
-            i += 1
-            set_pending(parts)
-        elif c in b"0123456789+-." and prev_ok:
-            m = re.match(rb"[+-]?[0-9]*\.?[0-9]+", raw[i:])
-            if dict_depth and last_name in (b"Alt",
-                                            b"ActualText"):
-                fail("indirect PDF /Alt or /ActualText "
-                     "reference cannot be extracted")
-            if not dict_depth:
-                prev_operand = 'other'
-            i += m.end() if m else 1
-        elif prev_ok and not dict_depth and (
-                raw[i:i + 3] == b"BDC"
-                or raw[i:i + 2] == b"DP") and (
-                i + (3 if raw[i:i + 3] == b"BDC" else 2) >= n
-                or raw[i + (3 if raw[i:i + 3] == b"BDC" else 2)]
-                in b" \t\r\n\x00\x0c()<>[]{}/%"):
-            if prev_operand == 'name':
-                fail("PDF marked-content property-list "
-                     "reference cannot be extracted")
-            prev_operand = None
-            i += 3 if raw[i:i + 3] == b"BDC" else 2
-        elif prev_ok and raw[i:i + 2] == b"BI" and (
-                i + 2 >= n or raw[i + 2] in b" \t\r\n\x00\x0c/"):
-            # Inline image: skip BI … ID <binary> EI.
-            idm = re.search(rb"\bID[ \t\r\n\x00\x0c]", raw[i:])
-            if idm is None:
-                fail("unterminated PDF inline image")
-            start = i + idm.end()
-            eim = re.search(rb"[ \t\r\n\x00\x0c]EI(?=[ \t\r\n\x00\x0c]|$)",
-                            raw[start:])
-            if eim is None:
-                fail("unterminated PDF inline image")
-            if pending not in (None, []):
-                fail("PDF text operand overwritten "
-                     "before use")
-            i = start + eim.end()
-        elif prev_ok and not dict_depth and raw[i:i + 2] in (
-                b"Tj", b"TJ") and (
-                i + 2 >= n or raw[i + 2] in b" \t\r\n\x00\x0c()<>[]{}/%"):
-            op = raw[i:i + 2]
-            if op == b"Tj" and isinstance(pending, str):
-                out.append(pending)
-            elif op == b"TJ" and isinstance(pending, list):
-                out.append(_pdf_tj_text(pending))
-            else:
-                fail(f"PDF {op.decode()} operator without a "
-                     "readable text operand")
-            pending = None
-            i += 2
-        elif prev_ok and not dict_depth and c in (39, 34):
-            if not isinstance(pending, str):
-                fail("PDF show-text operator without a readable "
-                     "text operand")
-            out.append(pending)
-            pending = None
-            i += 1
-        else:
-            i += 1
-    if pending not in (None, []):
-        fail("PDF text operand never shown by an operator")
-    return out
-
-
-def _pdf_decode(data):
-    """Bytes of one PDF string -> text. PDF strings are
-    PDFDocEncoding (approximated as Latin-1) or UTF-16BE with a
-    BOM; UTF-16BE without a BOM also occurs. Decoding UTF-16
-    bytes as Latin-1 leaves NULs interleaved and every
-    recognizer blind ("123-45-6789" once reached the packet
-    NUL-separated), so: honour BOMs, detect NUL-alternating
-    UTF-16, and stop on any other NUL-bearing string rather
-    than guessing at an unsupported encoding."""
-    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
-        codec = "utf-32"
-    elif data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        codec = "utf-16"
-    elif b"\x00" in data:
-        codec = None
-        if len(data) % 2 == 0 and len(data) >= 4:
-            even, odd = data[0::2], data[1::2]
-            even_nul = even.count(0) / len(even)
-            odd_nul = odd.count(0) / len(odd)
-            if even_nul >= 0.8 and odd_nul <= 0.2:
-                codec = "utf-16-be"
-            elif odd_nul >= 0.8 and even_nul <= 0.2:
-                codec = "utf-16-le"
-        if codec is None:
-            raise ValueError(
-                "PDF string contains NUL bytes in an unsupported "
-                "encoding — extraction would be unreliable, "
-                "stopping instead of guessing. Export text/CSV "
-                "from the source system instead.")
-    else:
-        return data.decode("latin-1", errors="replace")
-    try:
-        text = data.decode(codec)
-    except UnicodeDecodeError:
-        raise ValueError(
-            f"PDF string cannot decode as {codec} — extraction "
-            "would be unreliable, stopping instead of guessing. "
-            "Export text/CSV from the source system instead.")
-    if "\x00" in text:
-        raise ValueError(
-            "PDF string still contains NUL characters after "
-            f"{codec} decoding — stopping instead of guessing. "
-            "Export text/CSV from the source system instead.")
-    return text
-
-
-def _pdf_string(raw):
-    """Decode one PDF string operand: <hex> or (literal)."""
-    if raw.startswith(b"<"):
-        digits = re.sub(rb"\s+", b"", raw[1:-1])
-        if len(digits) % 2:
-            digits += b"0"
-        return _pdf_decode(bytes.fromhex(digits.decode("ascii")))
-    return _pdf_unescape(raw)
-
-
-def _pdf_unescape(raw):
-    s = raw[1:raw.rfind(b")")] if b")" in raw else raw
-    out = bytearray()
-    i = 0
-    escapes = {ord("n"): 10, ord("r"): 13, ord("t"): 9,
-               ord("b"): 8, ord("f"): 12, ord("("): 40,
-               ord(")"): 41, ord("\\"): 92}
-    while i < len(s):
-        c = s[i]
-        if c != 92 or i + 1 >= len(s):  # not a backslash escape
-            out.append(c)
-            i += 1
-            continue
-        nxt = s[i + 1]
-        if 48 <= nxt <= 55:  # octal escape, up to 3 digits
-            j = i + 1
-            while j < len(s) and j < i + 4 and 48 <= s[j] <= 55:
-                j += 1
-            out.append(int(s[i + 1:j], 8) & 0xFF)
-            i = j
-        elif nxt in (10, 13):  # line continuation
-            i += 2
-            if nxt == 13 and i < len(s) and s[i] == 10:
-                i += 1
-        else:
-            out.append(escapes.get(nxt, nxt))
-            i += 2
-    return _pdf_decode(bytes(out))
-
-
 # ---------------------------------------------------------------- presidio (optional)
 
 def presidio_flag_pass(text, state):
@@ -2818,20 +2006,11 @@ def process_file(path, state, use_presidio=False, source=None):
     if suffix in (".txt", ".md"):
         text = read_text_strict(path)
     elif suffix == ".pdf":
-        text = read_pdf_text(path)
-        if text is None:
-            raise ValueError(
-                f"{source}: no extractable text layer — this looks "
-                "like a scanned/image PDF. v0 stops here rather than "
-                "guessing (OCR is a later phase, EX-16/EX-17). Export "
-                "text/CSV from the source system instead.")
-        state.warnings.append(
-            f"{source}: PDF text extracted with stdlib parser; "
-            "layout/tables may be flattened — review packet closely.")
+        raise ValueError(pdf_refusal(source))
     else:
         raise ValueError(
             f"{source}: unsupported type {suffix!r} "
-            "(v0: .csv .tsv .xlsx .txt .md, text-layer .pdf)")
+            "(v0.1: .csv .tsv .xlsx .txt .md; no PDF yet)")
     if re.search(r"\$\s?[\d,]+\.\d{2}|revenue|payroll|balance sheet|"
                  r"profit|invoice", text, re.I):
         state.financial = True
@@ -3003,7 +2182,7 @@ def tier_recommendation(state, blocked):
                 "subscription models.")
     if state.vault:
         return ("Tier B — placeholdered, no financials detected. "
-                "Muse chat is Daniel's eyes-open call; ZDR preferred.")
+                "Muse chat is the code owner's eyes-open call; ZDR preferred.")
     return "Tier B/C — no identifiers or financials detected by v0."
 
 
@@ -3106,12 +2285,38 @@ def _invalidate_artifacts(paths, out_dir):
             (out_dir / name).unlink(missing_ok=True)
 
 
+
+def pdf_refusal(name):
+    return (f"{name}: PDF ingestion is not supported in v0.1 — "
+            "the hand-rolled extractor could silently drop or "
+            "split text, so PDFs are refused rather than guessed "
+            "at. Export text/CSV from the source system, or "
+            "convert the PDF externally (e.g. pdftotext) and "
+            "redact the resulting text. PDF support returns in "
+            "v0.2 on a real extraction engine (Docling-class).")
+
+
 def run(paths, out_dir, deny_path, allow_path, policy_path,
         use_presidio=False):
     # Invalidate any prior run's artifacts before loading config:
     # a failed run (missing deny-list included) must not leave a
     # stale clean packet/report/vault looking current.
     _invalidate_artifacts(paths, out_dir)
+    # Pre-scan: refuse PDFs before processing anything, so a
+    # mixed inbox never yields a partial packet that looks
+    # complete.
+    for path in paths:
+        if path.suffix.lower() == ".pdf":
+            raise ValueError(pdf_refusal(path.name))
+        # A PDF renamed .txt/.csv is still a PDF: sniff magic
+        # bytes so the refusal cannot be bypassed by renaming.
+        try:
+            with open(path, "rb") as fh:
+                magic = fh.read(5)
+        except OSError:
+            magic = b""
+        if magic == b"%PDF-":
+            raise ValueError(pdf_refusal(path.name))
     out_dir.mkdir(parents=True, exist_ok=True)
     state = State(load_deny(deny_path), load_allow(allow_path),
                   load_policy(policy_path))
@@ -3358,23 +2563,6 @@ def selftest():
         check("xlsx sheet-name metadata redacted",
               "jane@example.com" not in pkt)
 
-        # PDF: compressed + unfiltered content streams both read.
-        comp = zlib.compress(
-            b"BT (Compressed paragraph text here) Tj ET")
-        plain = b"BT (Unfiltered revenue total paragraph) Tj ET"
-        (td / "doc.pdf").write_bytes(
-            b"%%PDF-1.4\n1 0 obj\n<< /Length %d /Filter "
-            b"/FlateDecode >>\nstream\n" % len(comp) + comp +
-            b"\nendstream\nendobj\n2 0 obj\n<< /Length %d >>\n"
-            b"stream\n" % len(plain) + plain +
-            b"\nendstream\nendobj\n%%%%EOF\n")
-        run([td / "doc.pdf"], td / "outpdf", td / "deny-list.txt",
-            td / "allow-list.txt", None)
-        pkt = (td / "outpdf" / "packet.md").read_text(encoding="utf-8")
-        check("pdf compressed and unfiltered streams both read",
-              "Compressed paragraph" in pkt
-              and "Unfiltered revenue" in pkt)
-
         # --presidio on a table must actually invoke the pass on
         # retained content, never silently skip it.
         presidio_calls = []
@@ -3431,279 +2619,6 @@ def selftest():
               and pkt.startswith("# DO NOT SEND")
               and "123-45-67B9" not in pkt)
 
-        hex_text = "Total revenue 99999 and SSN 123-45-6789".encode(
-            "latin-1").hex().encode("ascii")
-        (td / "hex.pdf").write_bytes(
-            b"%PDF-1.4\n1 0 obj\n<< /Length 165 >>\nstream\n"
-            b"BT (Opening paragraph text for length) Tj <" +
-            hex_text + b"> Tj "
-            b"(Octal SSN 123\\05545\\0556789 end) Tj ET\n"
-            b"endstream\nendobj\n%%EOF\n")
-        run([td / "hex.pdf"], td / "outhex", td / "deny-list.txt",
-            td / "allow-list.txt", None)
-        pkt = (td / "outhex" / "packet.md").read_text(
-            encoding="utf-8")
-        check("pdf hex string decoded and redacted",
-              "Total revenue 99999" in pkt
-              and "123-45-6789" not in pkt)
-        check("pdf octal escapes decoded before redaction",
-              "Octal SSN" in pkt and "123\\055" not in pkt)
-
-        # Balanced unescaped parentheses inside a literal are
-        # valid PDF; a regex operand silently dropped such
-        # paragraphs. Tj and TJ forms both extract whole.
-        (td / "nested.pdf").write_bytes(
-            b"%PDF-1.4\n1 0 obj\n<< /Length 124 >>\nstream\n"
-            b"BT (Opening paragraph text for length) Tj "
-            b"(Total (net) revenue SSN 123-45-6789 end) Tj "
-            b"[(Grouped (gross) total 99999)] TJ ET\n"
-            b"endstream\nendobj\n%%EOF\n")
-        run([td / "nested.pdf"], td / "outnested",
-            td / "deny-list.txt", td / "allow-list.txt", None)
-        pkt = (td / "outnested" / "packet.md").read_text(
-            encoding="utf-8")
-        check("pdf nested-paren Tj and TJ extracted whole",
-              "Total (net) revenue" in pkt
-              and "Grouped (gross) total 99999" in pkt
-              and "123-45-6789" not in pkt)
-
-        # A filter chain we cannot fully decode stops, even
-        # when FlateDecode is one of the layers.
-        comp = zlib.compress(
-            b"BT (Chained filter paragraph text here) Tj ET")
-        (td / "chain.pdf").write_bytes(
-            b"%%PDF-1.4\n1 0 obj\n<< /Length %d /Filter "
-            b"[/FlateDecode /ASCII85Decode] >>\nstream\n"
-            % len(comp) + comp +
-            b"\nendstream\nendobj\n%%EOF\n")
-        try:
-            run([td / "chain.pdf"], td / "outchain",
-                td / "deny-list.txt", td / "allow-list.txt", None)
-            check("pdf filter chain stops", False)
-        except ValueError as e:
-            check("pdf filter chain stops",
-                  "unsupported PDF stream filter" in str(e))
-
-        # A stray /Image token does not spoof the image
-        # exemption for a chained-filter content stream.
-        (td / "spoof.pdf").write_bytes(
-            b"%%PDF-1.4\n1 0 obj\n<< /Length %d /Foo /Image "
-            b"/Filter [/FlateDecode /ASCII85Decode] >>\nstream\n"
-            % len(comp) + comp +
-            b"\nendstream\nendobj\n%%EOF\n")
-        try:
-            run([td / "spoof.pdf"], td / "outspoof",
-                td / "deny-list.txt", td / "allow-list.txt", None)
-            check("pdf stray /Image does not exempt chain", False)
-        except ValueError as e:
-            check("pdf stray /Image does not exempt chain",
-                  "unsupported PDF stream filter" in str(e))
-
-        # Flate image/metadata streams are skipped, not scanned
-        # as content; /Alt text is extracted; comments and
-        # inline images do not trip the scanner.
-        img = zlib.compress(b"\x27\x22\x28\xff" * 64)
-        (td / "img.pdf").write_bytes(
-            b"%%PDF-1.4\n1 0 obj\n<< /Length 198 >>\nstream\n"
-            b"BT %% comment with ' and Tj and (unclosed\n"
-            b"/Span << /Alt (Alt SSN 123-45-6789) >> BDC "
-            b"(Visible paragraph text for length) Tj EMC "
-            b"BI /W 1 /H 1 /CS /G /BPC 8 ID \x27\x22\x28 EI "
-            b"(After image paragraph text) Tj ET\n"
-            b"endstream\nendobj\n"
-            b"2 0 obj\n<< /Type /XObject /Subtype /Image "
-            b"/Length %d /Filter /FlateDecode >>\nstream\n"
-            % len(img) + img +
-            b"\nendstream\nendobj\n%%EOF\n")
-        run([td / "img.pdf"], td / "outimg",
-            td / "deny-list.txt", td / "allow-list.txt", None)
-        pkt = (td / "outimg" / "packet.md").read_text(
-            encoding="utf-8")
-        check("pdf image skipped, Alt extracted, comment/inline "
-              "image tolerated",
-              "Visible paragraph" in pkt
-              and "After image paragraph" in pkt
-              and "Alt SSN" in pkt
-              and "123-45-6789" not in pkt)
-
-        # Nested-dict spoof, form-feed operator boundary, CR
-        # comment, dash array, indirect /Alt.
-        (td / "spoof2.pdf").write_bytes(
-            b"%%PDF-1.4\n1 0 obj\n<< /Length %d /Filter "
-            b"/FlateDecode /DecodeParms << /Subtype /Image >> "
-            b">>\nstream\n" % len(comp) + comp +
-            b"\nendstream\nendobj\n%%EOF\n")
-        run([td / "spoof2.pdf"], td / "outspoof2",
-            td / "deny-list.txt", td / "allow-list.txt", None)
-        pkt = (td / "outspoof2" / "packet.md").read_text(
-            encoding="utf-8")
-        check("pdf nested /Subtype does not skip content stream",
-              "Chained filter paragraph" in pkt)
-        (td / "misc.pdf").write_bytes(
-            b"%PDF-1.4\n1 0 obj\n<< /Length 89 >>\nstream\n"
-            b"BT [3 2] 0 d %x\r"
-            b"(CR comment paragraph text here) Tj\x0c"
-            b"(Second visible paragraph text) Tj ET\n"
-            b"endstream\nendobj\n%%EOF\n")
-        run([td / "misc.pdf"], td / "outmisc",
-            td / "deny-list.txt", td / "allow-list.txt", None)
-        pkt = (td / "outmisc" / "packet.md").read_text(
-            encoding="utf-8")
-        check("pdf dash array, CR comment, form-feed boundary",
-              "CR comment paragraph" in pkt
-              and "Second visible paragraph" in pkt)
-        (td / "indalt.pdf").write_bytes(
-            b"%PDF-1.4\n1 0 obj\n<< /Length 75 >>\nstream\n"
-            b"BT /Span << /Alt 5 0 R >> BDC "
-            b"(Visible paragraph text for length) Tj EMC ET\n"
-            b"endstream\nendobj\n%%EOF\n")
-        try:
-            run([td / "indalt.pdf"], td / "outindalt",
-                td / "deny-list.txt", td / "allow-list.txt", None)
-            check("pdf indirect /Alt stops", False)
-        except ValueError as e:
-            check("pdf indirect /Alt stops", "indirect" in str(e))
-
-        # String/bool dict values do not shift key pairing;
-        # begincmap in shown text is text; Type1C font stream
-        # is skipped.
-        (td / "dictval.pdf").write_bytes(
-            b"%%PDF-1.4\n1 0 obj\n<< /Foo (x) /Bar true "
-            b"/Length %d /Filter /FlateDecode >>\nstream\n"
-            % len(comp) + comp +
-            b"\nendstream\nendobj\n"
-            b"2 0 obj\n<< /Length 44 >>\nstream\n"
-            b"BT (begincmap is just shown text here) Tj ET\n"
-            b"endstream\nendobj\n"
-            b"3 0 obj\n<< /Subtype /Type1C /Length %d "
-            b"/Filter /FlateDecode >>\nstream\n"
-            % len(img) + img +
-            b"\nendstream\nendobj\n%%EOF\n")
-        run([td / "dictval.pdf"], td / "outdictval",
-            td / "deny-list.txt", td / "allow-list.txt", None)
-        pkt = (td / "outdictval" / "packet.md").read_text(
-            encoding="utf-8")
-        check("pdf dict values, begincmap text, Type1C skipped",
-              "Chained filter paragraph" in pkt
-              and "begincmap is just shown text" in pkt)
-
-        # --- CodeRabbit review of 0484112, one check each ---
-        def pdf1(dict_extra, payload,
-                 tail=b"\nendstream\nendobj\n%%EOF\n"):
-            return (b"%%PDF-1.4\n1 0 obj\n<< /Length %d "
-                    % len(payload) + dict_extra
-                    + b" >>\nstream\n" + payload + tail)
-
-        def pdf_packet(name, data):
-            (td / name).write_bytes(data)
-            run([td / name], td / ("out-" + name),
-                td / "deny-list.txt", td / "allow-list.txt",
-                None)
-            return (td / ("out-" + name) / "packet.md"
-                    ).read_text(encoding="utf-8")
-
-        # TJ positioning gaps are word boundaries: ignoring
-        # -250 joined label, SSN, and following word into one
-        # unmaskable token.
-        pkt = pdf_packet("tjgap.pdf", pdf1(b"",
-            b"BT [(SSN)-250(123-45-6789)-250"
-            b"(paid in full today)]TJ ET"))
-        check("pdf TJ gap reconstructs word boundaries",
-              "123-45-6789" not in pkt
-              and "paid in full today" in pkt)
-        # Kerning-size adjustments keep fragments joined, so
-        # an identifier split across TJ parts still masks.
-        pkt = pdf_packet("tjfrag.pdf", pdf1(b"",
-            b"BT [(Opening paragraph text for length )]TJ "
-            b"[(123-45-)(6789)]TJ "
-            b"[(Payroll total )10(99999 today)]TJ ET"))
-        check("pdf TJ kerning fragments stay joined",
-              "123-45-6789" not in pkt
-              and "Payroll total 99999" in pkt)
-        # An SSN split across two Tj operands masks; the
-        # newline join alone is not an identifier separator.
-        pkt = pdf_packet("tjsplit.pdf", pdf1(b"",
-            b"BT (Opening paragraph text for length) Tj "
-            b"(SSN 123-4) Tj (5-6789) Tj "
-            b"(Jane) Tj (Example approved the payroll) Tj "
-            b"(Total revenue 99999) Tj "
-            b"(2026 report paragraph here) Tj ET"))
-        check("pdf SSN split across Tj operands masked",
-              "123-45-6789" not in pkt
-              and "123-4" not in pkt)
-        check("pdf operand join keeps names and records apart",
-              "Jane" not in pkt and "PERSON_1" in pkt
-              and "99999" in pkt
-              and "2026 report paragraph" in pkt)
-        # /Length1 and /Alternate alone do not suppress shown
-        # text: explicit Form, and ambiguous streams whose
-        # payload carries text operators, are extracted.
-        shown = b"BT (Visible paragraph SSN 123-45-6789) Tj ET"
-        pkt = pdf_packet("formlen1.pdf", pdf1(
-            b"/Type /XObject /Subtype /Form /Length1 5",
-            shown))
-        check("pdf Form stream with /Length1 extracted",
-              "Visible paragraph" in pkt
-              and "123-45-6789" not in pkt)
-        pkt = pdf_packet("len1spoof.pdf",
-                         pdf1(b"/Length1 5", shown))
-        check("pdf /Length1 content stream not suppressed",
-              "Visible paragraph" in pkt
-              and "123-45-6789" not in pkt)
-        pkt = pdf_packet("altspoof.pdf",
-                         pdf1(b"/Alternate /DeviceRGB /N 3",
-                              shown))
-        check("pdf /Alternate content stream not suppressed",
-              "Visible paragraph" in pkt
-              and "123-45-6789" not in pkt)
-        # Genuine font/ICC payloads (flate or raw binary, no
-        # text operators) are still skipped, not extracted
-        # or stopped on.
-        font = zlib.compress(b"\x00\x01font program bytes " * 8)
-        icc = zlib.compress(b"\x00\x02icc profile bytes " * 8)
-        rawfont = b"\x00\x01\x02raw font program bytes here"
-        pkt = pdf_packet("genuine.pdf",
-            pdf1(b"", b"BT (Genuine streams paragraph text) "
-                       b"Tj ET")[:-len(b"%%EOF\n")]
-            + b"2 0 obj\n<< /Length1 999 /Length %d "
-              b"/Filter /FlateDecode >>\nstream\n" % len(font)
-            + font + b"\nendstream\nendobj\n"
-            + b"3 0 obj\n<< /Alternate /DeviceRGB /N 3 "
-              b"/Length %d /Filter /FlateDecode >>\nstream\n"
-              % len(icc)
-            + icc + b"\nendstream\nendobj\n"
-            + b"4 0 obj\n<< /Length1 999 /Length %d >>\n"
-              b"stream\n" % len(rawfont)
-            + rawfont + b"\nendstream\nendobj\n%%EOF\n")
-        check("pdf genuine font and ICC streams skipped",
-              "Genuine streams paragraph" in pkt)
-        # Stream endings: \r-only and no line ending before
-        # endstream are consumed via verified /Length, not
-        # silently dropped; indirect /Length still stops.
-        payload = b"BT (CR stream paragraph SSN 123-45-6789) Tj ET"
-        pkt = pdf_packet("crstream.pdf",
-            b"%%PDF-1.4\r1 0 obj\r<< /Length %d >>\rstream\r"
-            % len(payload) + payload
-            + b"\rendstream\rendobj\r%%EOF\r")
-        check("pdf CR-only stream endings extracted",
-              "CR stream paragraph" in pkt
-              and "123-45-6789" not in pkt)
-        pkt = pdf_packet("noeol.pdf", pdf1(b"", payload,
-            tail=b"endstream\nendobj\n%%EOF\n"))
-        check("pdf no line ending before endstream extracted",
-              "CR stream paragraph" in pkt
-              and "123-45-6789" not in pkt)
-        (td / "indlen.pdf").write_bytes(
-            b"%PDF-1.4\r1 0 obj\r<< /Length 5 0 R >>\rstream\r"
-            + payload + b"\rendstream\rendobj\r%%EOF\r")
-        try:
-            run([td / "indlen.pdf"], td / "outindlen",
-                td / "deny-list.txt", td / "allow-list.txt",
-                None)
-            check("pdf indirect /Length CR stream stops", False)
-        except ValueError as e:
-            check("pdf indirect /Length CR stream stops",
-                  "indirect" in str(e))
 
         (td / "plural.csv").write_text(
             "SSNs,Bank Acct,Customers,Employees,E-mail,Account,"
@@ -3769,38 +2684,6 @@ def selftest():
 
         # --- CodeRabbit review of b808f76, one check each ---
         (td / "empty2.txt").write_text("", encoding="utf-8")
-
-        # 1. UTF-16BE PDF hex string (BOM and bare) decodes
-        # before recognition; NUL-bearing unsupported stops.
-        for label, raw in (
-                ("bom", b"\xfe\xff" + "Opening paragraph SSN "
-                 "123-45-6789 total revenue".encode("utf-16-be")),
-                ("bare", "Opening paragraph SSN 123-45-6789 "
-                 "total revenue".encode("utf-16-be"))):
-            content = (b"BT <" + raw.hex().encode("ascii")
-                       + b"> Tj ET")
-            (td / f"u16{label}.pdf").write_bytes(
-                b"%%PDF-1.4\n1 0 obj\n<< /Length %d >>\n"
-                b"stream\n" % len(content) + content +
-                b"\nendstream\nendobj\n%%EOF\n")
-            run([td / f"u16{label}.pdf"], td / f"outu16{label}",
-                td / "deny-list.txt", td / "empty2.txt", None)
-            pkt = (td / f"outu16{label}" / "packet.md").read_text(
-                encoding="utf-8")
-            check(f"pdf UTF-16BE hex ({label}) decoded+redacted",
-                  "Opening paragraph" in pkt
-                  and "123-45-6789" not in pkt
-                  and "\x00" not in pkt)
-        (td / "nul.pdf").write_bytes(
-            b"%PDF-1.4\n1 0 obj\n<< /Length 54 >>\nstream\n"
-            b"BT (Opening paragraph text here) Tj <4100420043> Tj "
-            b"ET\nendstream\nendobj\n%%EOF\n")
-        try:
-            run([td / "nul.pdf"], td / "outnul",
-                td / "deny-list.txt", td / "empty2.txt", None)
-            check("pdf unsupported NUL string stops", False)
-        except ValueError:
-            check("pdf unsupported NUL string stops", True)
 
         # 2. Context judged on original text: bank masking must
         # not push the SSN context word out of the window.
@@ -4953,8 +3836,7 @@ def selftest():
               and ("(?" + ">") not in source_text
               and time.time() - t0 < 2.0)
 
-        # 4. Break-before-dash wraps mask (text and a PDF
-        # string split at the dash); a bare newline between
+        # 4. Break-before-dash wraps mask; a bare newline between
         # digit groups is still not a separator.
         (td / "wrap.txt").write_text(
             "SSN 123\n-45-6789 and 123-45\n-6789 and "
@@ -4965,23 +3847,11 @@ def selftest():
                         None)
         pkt = (td / "outwrap" / "packet.md").read_text(
             encoding="utf-8")
-        (td / "wrap.pdf").write_bytes(
-            b"%PDF-1.4\n1 0 obj\n<< /Length 69 >>\nstream\n"
-            b"BT (Opening paragraph SSN 123) Tj "
-            b"(-45-6789 total revenue here) Tj ET\n"
-            b"endstream\nendobj\n%%EOF\n")
-        st2, probs2 = run([td / "wrap.pdf"], td / "outwrappdf",
-                          td / "deny-list.txt", td / "empty2.txt",
-                          None)
-        pkt2 = (td / "outwrappdf" / "packet.md").read_text(
-            encoding="utf-8")
-        check("break-before-dash SSN/ITIN masked (text + PDF), "
+        check("break-before-dash SSN/ITIN masked (text), "
               "bare newline not a separator",
               pkt.count("[SSN-REMOVED]") == 2
               and "[ITIN-REMOVED]" in pkt
-              and "123\n45 6789" in pkt and probs == []
-              and "[SSN-REMOVED]" in pkt2
-              and "-45-6789" not in pkt2 and probs2 == [])
+              and "123\n45 6789" in pkt and probs == [])
 
         # 5. XLSX elapsed-time formats keep their category:
         # 1.5 at [h]:mm:ss (custom and built-in 46) is
@@ -5796,14 +4666,41 @@ def selftest():
               and "123-45-6789" not in report
               and "employee_[SSN-REMOVED].txt" in report)
 
-        # Scanned PDF stops.
+        # PDFs refused in v0.1 (no ingestion yet): alone, and
+        # mixed with a valid file (pre-scan: no partial packet).
         (td / "scan.pdf").write_bytes(b"%PDF-1.4 fake image only")
         try:
             run([td / "scan.pdf"], td / "out3", td / "deny-list.txt",
                 td / "allow-list.txt", None)
-            check("scanned PDF stops pipeline", False)
+            check("pdf refused with workaround named", False)
         except ValueError as e:
-            check("scanned PDF stops pipeline", "scanned" in str(e))
+            check("pdf refused with workaround named",
+                  "scan.pdf" in str(e)
+                  and "not supported in v0.1" in str(e)
+                  and "Export text/CSV" in str(e)
+                  and not (td / "out3" / "packet.md").exists())
+        try:
+            run([td / "memo.txt", td / "scan.pdf"], td / "outmix",
+                td / "deny-list.txt", td / "allow-list.txt", None)
+            check("pdf mixed with text stops before packet", False)
+        except ValueError:
+            check("pdf mixed with text stops before packet",
+                  not (td / "outmix" / "packet.md").exists())
+        try:
+            run([td / "SCAN.PDF"], td / "outupper",
+                td / "deny-list.txt", td / "allow-list.txt", None)
+            check("pdf refusal is case-insensitive", False)
+        except ValueError as e:
+            check("pdf refusal is case-insensitive",
+                  "SCAN.PDF" in str(e))
+        (td / "renamed.txt").write_bytes(b"%PDF-1.4 fake")
+        try:
+            run([td / "renamed.txt"], td / "outrenamed",
+                td / "deny-list.txt", td / "allow-list.txt", None)
+            check("renamed pdf refused by magic bytes", False)
+        except ValueError as e:
+            check("renamed pdf refused by magic bytes",
+                  "renamed.txt" in str(e))
 
         # A failed run invalidates the previous run's packet.
         stale = td / "outstale"
@@ -5859,7 +4756,7 @@ def main(argv=None):
             # current after a failed run.
             _invalidate_artifacts(paths, Path(args.out))
             print(f"inbox/ is empty ({inbox}). Drop CSV/XLSX/TXT/MD/"
-                  "text-PDF files there, or pass paths. "
+                  "files there (no PDF in v0.1), or pass paths. "
                   "Try: python3 redact.py selftest", file=sys.stderr)
             return 1
     missing = [p for p in paths if not p.exists()]
