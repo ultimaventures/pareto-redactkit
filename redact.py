@@ -1771,6 +1771,23 @@ def _xlsx_serial_to_iso(serial, date1904):
         else day.isoformat()
 
 
+def _xlsx_decode_escapes(value):
+    """Decode XLSX _xHHHH_ escapes in a string value. Excel
+    stores characters XML cannot carry (a carriage return in a
+    multiline cell is _x000D_) as literal escape text, which XML
+    parsing does not decode — recognizers, the deny list, and
+    the egress lint would see the escape instead of the
+    character, so an identifier split by it shipped clean. One
+    left-to-right pass: _x005F_ (an authored literal underscore)
+    decodes to "_" and the text after it is not re-scanned, so
+    a literal "_x000D_" the author typed stays literal. Decoded
+    CR/CRLF normalize to LF, the line ending the rest of the
+    pipeline matches on."""
+    decoded = re.sub(r"_x([0-9A-Fa-f]{4})_",
+                     lambda m: chr(int(m.group(1), 16)), value)
+    return decoded.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def read_xlsx(path):
     """Stdlib XLSX: zip + XML. Returns {sheet_name: rows}.
     Date-formatted numeric cells convert from Excel serials to
@@ -1785,10 +1802,10 @@ def read_xlsx(path):
         if "xl/sharedStrings.xml" in names:
             root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
             for si in root.findall("m:si", ns):
-                shared.append("".join(
+                shared.append(_xlsx_decode_escapes("".join(
                     t.text or "" for t in si.iter(
                         "{http://schemas.openxmlformats.org/"
-                        "spreadsheetml/2006/main}t")))
+                        "spreadsheetml/2006/main}t"))))
         workbook = ET.fromstring(zf.read("xl/workbook.xml"))
         workbook_pr = workbook.find("m:workbookPr", ns)
         date1904 = workbook_pr is not None and \
@@ -1875,12 +1892,17 @@ def read_xlsx(path):
                         # Rich inline strings split text across runs;
                         # collect every descendant text run, as the
                         # shared-string reader does.
-                        value = "".join(
+                        value = _xlsx_decode_escapes("".join(
                             x.text or "" for x in is_el.iter(
                                 "{http://schemas.openxmlformats.org/"
-                                "spreadsheetml/2006/main}t"))
+                                "spreadsheetml/2006/main}t")))
                     elif v is not None:
                         value = v.text or ""
+                        if t == "str":
+                            # Cached formula string result: a
+                            # string like the shared/inline
+                            # paths, escapes included.
+                            value = _xlsx_decode_escapes(value)
                         if t in (None, "n") and re.fullmatch(
                                 r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
                                 r"[eE][+-]?\d+",
@@ -1951,7 +1973,12 @@ def read_xlsx(path):
                     cells[col] = value
                 width = max(cells) + 1 if cells else 0
                 rows.append([cells.get(i, "") for i in range(width)])
-            sheets[sheet.get("name", "Sheet")] = rows
+            # Sheet names reach the packet as headings, so they
+            # get the same escape decoding as cell strings: an
+            # identifier split by _x000D_ in a sheet name is the
+            # same leak shape as one in a cell.
+            sheets[_xlsx_decode_escapes(
+                sheet.get("name", "Sheet"))] = rows
         return sheets
 
 
@@ -2083,8 +2110,16 @@ def egress_lint(packet, state):
 
     lines = packet.splitlines()
     for i, line in enumerate(lines[:-1]):
-        if not (line.startswith("|")
-                and re.fullmatch(r"\|[\s:|-]+\|", lines[i + 1])):
+        # Outer pipes are optional in GFM tables: a pipe-less
+        # header/separator pair is the same table, and matching
+        # only the piped form let a bare account number under an
+        # Account header through on pipe syntax alone. The
+        # separator must still carry a pipe and a dash, so a
+        # setext heading underline ("---" under prose) is not
+        # read as a one-column table.
+        sep = lines[i + 1].strip()
+        if not ("|" in line and "|" in sep and "-" in sep
+                and re.fullmatch(r"\|?[\s:|-]+\|?", sep)):
             continue
         header = md_cells(line)
         cols = [j for j, h in enumerate(header)
@@ -2093,7 +2128,10 @@ def egress_lint(packet, state):
         if not cols:
             continue
         for row_line in lines[i + 2:]:
-            if not row_line.startswith("|"):
+            # Rows run to the blank line, pipe-less rows
+            # included: a one-cell row under an Account-first
+            # header carries no pipe and is still a table row.
+            if not row_line.strip():
                 break
             cells = md_cells(row_line)
             # An account run inside an allow-listed grouped
@@ -4717,6 +4755,87 @@ def selftest():
                   "prefixed.txt" in str(e)
                   and not (td / "outprefixed"
                            / "packet.md").exists())
+
+        # XLSX _xHHHH_ escapes decode before recognition, on
+        # every string path: shared string (SSN split by an
+        # escaped CR), inline string (deny-listed name split the
+        # same way), cached formula string (email with a
+        # trailing escaped CR). An authored literal escape
+        # (_x005F_ + x000D_) stays literal text.
+        (td / "esc-allow.txt").write_text("", encoding="utf-8")
+        with zipfile.ZipFile(td / "escapes.xlsx", "w") as zf:
+            zf.writestr("xl/workbook.xml",
+                        f'<workbook xmlns="{ns_main}" '
+                        f'xmlns:r="{ns_r}"><sheets>'
+                        '<sheet name="jane@example.com_x000D_" '
+                        'sheetId="1" '
+                        'r:id="rId1"/></sheets></workbook>')
+            zf.writestr("xl/_rels/workbook.xml.rels",
+                        '<Relationships xmlns="http://schemas.'
+                        'openxmlformats.org/package/2006/'
+                        'relationships"><Relationship Id="rId1" '
+                        'Type="x" Target="worksheets/sheet1.xml"/>'
+                        '</Relationships>')
+            zf.writestr("xl/sharedStrings.xml",
+                        f'<sst xmlns="{ns_main}"><si><t>'
+                        'SSN 123-45-_x000D_\n6789'
+                        '</t></si></sst>')
+            zf.writestr("xl/worksheets/sheet1.xml",
+                        f'<worksheet xmlns="{ns_main}"><sheetData>'
+                        '<row><c r="A1" t="inlineStr"><is>'
+                        '<t>Note</t></is></c>'
+                        '<c r="B1" t="inlineStr"><is>'
+                        '<t>Detail</t></is></c></row>'
+                        '<row><c r="A2" t="s"><v>0</v></c>'
+                        '<c r="B2" t="inlineStr"><is>'
+                        '<t>ok</t></is></c></row>'
+                        '<row><c r="A3" t="inlineStr"><is>'
+                        '<t>Jane_x000D_\nExample</t></is></c>'
+                        '<c r="B3" t="str"><f>X</f>'
+                        '<v>jane@example.com_x000D_</v></c></row>'
+                        '<row><c r="A4" t="inlineStr"><is>'
+                        '<t>_x005F_x000D_ marker</t></is></c>'
+                        '<c r="B4" t="inlineStr"><is>'
+                        '<t>ok</t></is></c></row>'
+                        '</sheetData></worksheet>')
+        st, probs = run([td / "escapes.xlsx"], td / "outesc",
+                        td / "deny-list.txt", td / "esc-allow.txt",
+                        None)
+        pkt = (td / "outesc" / "packet.md").read_text(
+            encoding="utf-8")
+        check("xlsx _xHHHH_ escapes decoded before recognition",
+              "123-45" not in pkt and "6789" not in pkt
+              and not re.search(r"(?<!\w)Jane(?!\w)", pkt)
+              and "jane@example.com" not in pkt
+              and probs == [])
+        check("xlsx authored literal _xHHHH_ stays literal",
+              "_x000D_ marker" in pkt
+              and _xlsx_decode_escapes("_x005F_x000D_")
+              == "_x000D_"
+              and _xlsx_decode_escapes("a_x000D_\nb")
+              == "a\nb")
+
+        # A markdown table without outer pipes is the same
+        # table: a bare account number under an Account header
+        # blocks the packet, in the lint and end to end.
+        probe = State([], set(), DEFAULT_POLICY)
+        (td / "pipeless.md").write_text(
+            "Note | Account\n--- | ---\nab | 9876543210\n",
+            encoding="utf-8")
+        st, probs = run([td / "pipeless.md"], td / "outpipe",
+                        td / "deny-list.txt", td / "esc-allow.txt",
+                        None)
+        pkt = (td / "outpipe" / "packet.md").read_text(
+            encoding="utf-8")
+        check("pipe-less markdown table account cell blocked",
+              bool(egress_lint(
+                  "Note | Account\n--- | ---\n"
+                  "ab | 9876543210\n", probe))
+              and bool(egress_lint(
+                  "Account | Note\n--- | ---\n"
+                  "9876543210\n", probe))
+              and bool(probs)
+              and pkt.startswith("# DO NOT SEND"))
 
         # A failed run invalidates the previous run's packet.
         stale = td / "outstale"
