@@ -2141,11 +2141,20 @@ def egress_lint(packet, state):
         sep = lines[i + 1].strip()
         # The header itself may be pipe-less ("Account" over
         # "|---|" is a one-column table); only the separator
-        # must carry the pipe and dash.
+        # must carry the pipe and dash. Header and separator
+        # must agree on cell count, and every separator cell
+        # must be dashes with optional alignment colons:
+        # "Account" over "--- | ---" is not a GFM table, and
+        # reading the following prose as an Account cell
+        # false-blocks order references.
         if not ("|" in sep and "-" in sep
                 and re.fullmatch(r"\|?[\s:|-]+\|?", sep)):
             continue
         header = md_cells(line)
+        sep_cells = md_cells(sep)
+        if len(sep_cells) != len(header) or not all(
+                re.fullmatch(r":?-+:?", c) for c in sep_cells):
+            continue
         cols = [j for j, h in enumerate(header)
                 if any(re.search(p, normalize_header(h))
                        for p in account_headers)]
@@ -2158,10 +2167,17 @@ def egress_lint(packet, state):
             # A new block also ends the table (GFM needs no
             # blank line before it): an ATX heading, fence,
             # blockquote, or thematic break means following
-            # prose is not another Account cell.
+            # prose is not another Account cell. A fence must
+            # be a complete opener (backtick fence info string
+            # holds no backtick, tilde fence none of its own
+            # marker) with no pipe: an inline-code cell such
+            # as "```note``` | x" is a table row, and treating
+            # its prefix as a fence let the next row's account
+            # number escape the scan.
             stripped = row_line.strip()
             if not stripped or re.match(
-                    r"#{1,6}(?:\s|$)|```|~~~|>|"
+                    r"#{1,6}(?:\s|$)|"
+                    r"(?:`{3,}[^`|]*|~{3,}[^~|]*)\s*$|>|"
                     r"(?:-{3,}|\*{3,}|_{3,})\s*$", stripped):
                 break
             cells = md_cells(row_line)
@@ -4931,6 +4947,46 @@ def selftest():
                   "| Account | Amount |\n|---|---|\n"
                   "| Payroll | 10 |\n## Orders\n"
                   "Order 9876543210\n", probe))
+
+        # Header/separator cell counts must match: "Account"
+        # over a two-cell separator is not a table, so the
+        # following order reference is prose, not a cell.
+        # An inline-code cell is a row, not a fence opener:
+        # the account number in the next row still blocks,
+        # while a genuine fence still ends the table.
+        check("mismatched separator is not a table",
+              not egress_lint(
+                  "Account\n--- | ---\n"
+                  "Order 9876543210\n", probe))
+        check("inline-code row does not end table scan",
+              bool(egress_lint(
+                  "Account | Note\n--- | ---\n"
+                  "```note``` | x\n9876543210 | y\n", probe))
+              and bool(egress_lint(
+                  "Account | Note\n--- | ---\n"
+                  "~~~note~~~ | x\n9876543210 | y\n", probe))
+              and not egress_lint(
+                  "| Account | Amount |\n|---|---|\n"
+                  "| Payroll | 10 |\n```\n"
+                  "Order 9876543210\n", probe))
+
+        # Escaped pipes stay inside one header cell for the
+        # count check; an empty separator cell is not a GFM
+        # delimiter row; a pipe in a fence info string keeps
+        # the scan running (fail-closed residual).
+        check("escaped pipe header cell still a table",
+              bool(egress_lint(
+                  "| Account | Note \\| x |\n|---|---|\n"
+                  "| 9876543210 | y |\n", probe)))
+        check("empty separator cell is not a table",
+              not egress_lint(
+                  "Account | Note\n| | --- |\n"
+                  "9876543210 | y\n", probe))
+        check("pipe-info fence does not end table scan",
+              bool(egress_lint(
+                  "| Account | Amount |\n|---|---|\n"
+                  "| Payroll | 10 |\n```a|b\n"
+                  "9876543210\n", probe)))
 
         # A failed run invalidates the previous run's packet.
         stale = td / "outstale"
