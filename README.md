@@ -102,7 +102,13 @@ with something on your system:
   text/CSV from the source system, or convert the PDF
   externally (e.g. `pdftotext`) and redact the resulting text —
   extraction quality then comes from a mature converter, and
-  RedactKit does the redaction. PDF support returns in v0.2 on
+  RedactKit does the redaction. Two caveats on converted text:
+  it loses the CSV/XLSX column (table) policy, so a table that
+  was a spreadsheet is safer exported as CSV, and converted
+  tables need a manual review of the packet; and `pdftotext`
+  does not OCR image-only pages, so scanned documents need an
+  OCR step first, and converted text should be compared
+  against the PDF before sending. PDF support returns in v0.2 on
   a real extraction engine (Docling-class), with OCR for
   scanned documents.
 - No variant joining beyond your deny-list, no interactive entity

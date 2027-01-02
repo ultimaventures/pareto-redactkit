@@ -2308,14 +2308,17 @@ def run(paths, out_dir, deny_path, allow_path, policy_path,
     for path in paths:
         if path.suffix.lower() == ".pdf":
             raise ValueError(pdf_refusal(path.name))
-        # A PDF renamed .txt/.csv is still a PDF: sniff magic
-        # bytes so the refusal cannot be bypassed by renaming.
+        # A PDF renamed .txt/.csv is still a PDF: sniff for the
+        # header so the refusal cannot be bypassed by renaming.
+        # Readers tolerate leading bytes (newline, BOM) before
+        # %PDF-, so search the first ~1024 bytes, not just offset 0
+        # (1028 read so a header starting at offset 1023 still matches).
         try:
             with open(path, "rb") as fh:
-                magic = fh.read(5)
+                head = fh.read(1028)
         except OSError:
-            magic = b""
-        if magic == b"%PDF-":
+            head = b""
+        if b"%PDF-" in head:
             raise ValueError(pdf_refusal(path.name))
     out_dir.mkdir(parents=True, exist_ok=True)
     state = State(load_deny(deny_path), load_allow(allow_path),
@@ -4701,6 +4704,19 @@ def selftest():
         except ValueError as e:
             check("renamed pdf refused by magic bytes",
                   "renamed.txt" in str(e))
+        # Leading bytes before the header (newline/BOM) must not
+        # bypass the sniff: readers tolerate them.
+        (td / "prefixed.txt").write_bytes(
+            b"\xef\xbb\xbf\n" + b" " * 1000 + b"%PDF-1.4 fake")
+        try:
+            run([td / "prefixed.txt"], td / "outprefixed",
+                td / "deny-list.txt", td / "allow-list.txt", None)
+            check("prefixed renamed pdf refused", False)
+        except ValueError as e:
+            check("prefixed renamed pdf refused",
+                  "prefixed.txt" in str(e)
+                  and not (td / "outprefixed"
+                           / "packet.md").exists())
 
         # A failed run invalidates the previous run's packet.
         stale = td / "outstale"
