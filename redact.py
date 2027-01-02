@@ -2174,12 +2174,22 @@ def egress_lint(packet, state):
             # "~~~python~test"): an inline-code cell such
             # as "```note``` | x" is a table row, and treating
             # its prefix as a fence let the next row's account
-            # number escape the scan.
-            stripped = row_line.strip()
+            # number escape the scan. Only spaces and tabs are
+            # markdown indentation: stripping all Unicode
+            # whitespace let a U+00A0-prefixed fence, heading,
+            # blockquote, or thematic break end the scan, and
+            # the account rows after it were never checked.
+            # The heading branch likewise takes only a space
+            # or tab after the hashes: "##\u00a0Orders" is not
+            # an ATX heading, and \s would match the U+00A0.
+            # Same for the thematic-break tail: "---\u00a0" is
+            # not a thematic break, so only spaces/tabs may
+            # follow the markers.
+            stripped = row_line.strip(" \t")
             if not stripped or re.match(
-                    r"#{1,6}(?:\s|$)|"
+                    r"#{1,6}(?:[ \t]|$)|"
                     r"(?:`{3,}[^`|]*|~{3,}[^|]*)\s*$|>|"
-                    r"(?:-{3,}|\*{3,}|_{3,})\s*$", stripped):
+                    r"(?:-{3,}|\*{3,}|_{3,})[ \t]*$", stripped):
                 break
             cells = md_cells(row_line)
             # An account run inside an allow-listed grouped
@@ -4996,6 +5006,27 @@ def selftest():
                   "Account | Note\n--- | ---\n"
                   "Payroll | ok\n~~~python~test\n"
                   "Order 9876543210\n~~~\n", probe))
+        # Only spaces/tabs are markdown indentation, so a
+        # U+00A0-prefixed fence, heading, blockquote, or
+        # thematic break is not a block ending and does not
+        # stop the scan; neither is a heading with U+00A0
+        # after the hashes nor a thematic break with U+00A0
+        # after the markers. The account row after each
+        # blocks.
+        check("nbsp-prefixed block does not end table scan",
+              all(egress_lint(
+                  "Account | Note\n--- | ---\n"
+                  "Payroll | ok\n\u00a0" + block + "\n"
+                  "9876543210 | y\n", probe)
+                  for block in ("~~~python~test", "```",
+                                "## Orders", "> quote",
+                                "---"))
+              and all(egress_lint(
+                  "Account | Note\n--- | ---\n"
+                  "Payroll | ok\n" + block + "\n"
+                  "9876543210 | y\n", probe)
+                  for block in ("##\u00a0Orders",
+                                "---\u00a0")))
 
         # A failed run invalidates the previous run's packet.
         stale = td / "outstale"
